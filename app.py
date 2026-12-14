@@ -7,15 +7,16 @@ st.set_page_config(
     page_title="나의 통합 대시보드",
     page_icon="📊",
     layout="wide",
-    initial_sidebar_state="expanded",
+    initial_sidebar_state="collapsed",
 )
 
-# 상단 Share 바에 가려지지 않도록 padding-top 조정
+# 상단 Share 바 여백 및 깔끔한 상단 메뉴 스타일
 st.markdown(
     """
     <style>
-    .block-container { padding-top: 3.2rem; padding-bottom: 0rem; padding-left: 1rem; padding-right: 1rem; }
+    .block-container { padding-top: 3.0rem; padding-bottom: 0rem; padding-left: 1rem; padding-right: 1rem; }
     iframe { border-radius: 12px; }
+    div[data-testid="stRadio"] > div { gap: 0.75rem; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -40,7 +41,7 @@ if not st.session_state["authenticated"]:
                 st.error("비밀번호가 일치하지 않습니다.")
     st.stop()
 
-# 2. 암호화된 대시보드 복호화 (캐싱으로 빠른 전환)
+# 2. 암호화된 대시보드 복호화
 @st.cache_data
 def load_dashboards(enc_key: str):
     with open("dashboards.txt", "rb") as f:
@@ -54,16 +55,22 @@ except Exception as e:
     st.error(f"대시보드 복호화 실패: Streamlit Secrets의 ENC_KEY를 확인해 주세요. ({e})")
     st.stop()
 
-# 3. 사이드바 메뉴
-with st.sidebar:
-    st.title("📌 대시보드 메뉴")
+# 3. 상단 가로 메뉴 바 (캘린더 · 건강 · 재고 · 자산)
+col_nav, col_opt, col_out = st.columns([6, 1.5, 1])
+
+with col_nav:
     selected = st.radio(
-        "화면 선택",
+        "대시보드 선택",
         list(dashboards.keys()),
+        horizontal=True,
         label_visibility="collapsed",
     )
-    st.divider()
-    frame_height = st.slider("화면 높이 조절 (px)", 700, 1600, 950, 50)
+
+with col_opt:
+    with st.popover("⚙️ 높이", use_container_width=True):
+        frame_height = st.slider("화면 높이 (px)", 700, 1600, 950, 50)
+
+with col_out:
     if st.button("로그아웃", use_container_width=True):
         st.session_state["authenticated"] = False
         st.rerun()
