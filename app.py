@@ -55,8 +55,13 @@ except Exception as e:
     st.error(f"대시보드 복호화 실패: Streamlit Secrets의 ENC_KEY를 확인해 주세요. ({e})")
     st.stop()
 
-# 3. 상단 가로 메뉴 바 (캘린더 · 건강 · 재고 · 자산)
-col_nav, col_opt, col_out = st.columns([6, 1.5, 1])
+# 3. 양방향 연동 설정 읽기 (Secrets에 설정된 경우 자동 주입)
+bridge_url = st.secrets.get("BRIDGE_URL", "").strip()
+bridge_token = st.secrets.get("BRIDGE_TOKEN", "").strip()
+bridge_ready = bool(bridge_url and bridge_token)
+
+# 4. 상단 가로 메뉴 바 (캘린더 · 건강 · 재고 · 자산)
+col_nav, col_status, col_opt, col_out = st.columns([5.2, 1.3, 1.2, 1])
 
 with col_nav:
     selected = st.radio(
@@ -65,6 +70,12 @@ with col_nav:
         horizontal=True,
         label_visibility="collapsed",
     )
+
+with col_status:
+    if bridge_ready:
+        st.caption("🟢 시트 양방향 ON")
+    else:
+        st.caption("⚪ 로컬 모드")
 
 with col_opt:
     with st.popover("⚙️ 높이", use_container_width=True):
@@ -75,5 +86,18 @@ with col_out:
         st.session_state["authenticated"] = False
         st.rerun()
 
-# 4. 선택된 HTML 대시보드 렌더링
-components.html(dashboards[selected], height=frame_height, scrolling=True)
+# 5. 선택된 HTML에 양방향 브릿지 정보 주입 후 렌더링
+html_content = dashboards[selected]
+if bridge_ready:
+    inject_script = (
+        f"<script>"
+        f"window.__BRIDGE_URL__ = {json.dumps(bridge_url)};"
+        f"window.__BRIDGE_TOKEN__ = {json.dumps(bridge_token)};"
+        f"</script>"
+    )
+    if "<head>" in html_content:
+        html_content = html_content.replace("<head>", "<head>" + inject_script, 1)
+    else:
+        html_content = inject_script + html_content
+
+components.html(html_content, height=frame_height, scrolling=True)
