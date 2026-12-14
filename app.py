@@ -10,11 +10,11 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# 여백 최소화 CSS
+# 상단 Share 바에 가려지지 않도록 padding-top 조정
 st.markdown(
     """
     <style>
-    .block-container { padding-top: 1rem; padding-bottom: 0rem; padding-left: 1rem; padding-right: 1rem; }
+    .block-container { padding-top: 3.2rem; padding-bottom: 0rem; padding-left: 1rem; padding-right: 1rem; }
     iframe { border-radius: 12px; }
     </style>
     """,
