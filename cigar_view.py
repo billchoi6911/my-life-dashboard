@@ -25,6 +25,19 @@ LINE_META = [
 ]
 
 
+def _safe_int(val, default: int = 0) -> int:
+    try:
+        if val is None or pd.isna(val):
+            return default
+        if isinstance(val, str):
+            val = val.replace(",", "").strip()
+            if not val:
+                return default
+        return int(round(float(val)))
+    except Exception:
+        return default
+
+
 def _norm_strength(raw: str) -> str:
     s = str(raw or "").strip().lower().replace(" ", "")
     if not s:
@@ -67,6 +80,10 @@ def _price_tier(price: int, item_type: str) -> str:
     return "프리미엄"
 
 
+def _bump_th_ver():
+    st.session_state["cigar_th_ver"] = int(st.session_state.get("cigar_th_ver", 0)) + 1
+
+
 def _load_thresholds(force: bool = False) -> dict:
     if "cigar_thresholds" in st.session_state and not force:
         return st.session_state["cigar_thresholds"]
@@ -78,16 +95,19 @@ def _load_thresholds(force: bool = False) -> dict:
             if isinstance(remote, dict):
                 for k in th:
                     if k in remote and remote[k] is not None:
-                        th[k] = int(remote[k])
+                        th[k] = max(1, _safe_int(remote[k], th[k]))
         except Exception:
             pass
 
     st.session_state["cigar_thresholds"] = th
+    if force:
+        _bump_th_ver()
     return th
 
 
 def _save_thresholds(th: dict):
     st.session_state["cigar_thresholds"] = th
+    _bump_th_ver()
     if sheet_api.is_configured():
         try:
             sheet_api.set_kv("cigar_thresholds", th)
@@ -108,8 +128,8 @@ def _load_items(force: bool = False) -> list[dict]:
                 b = str(r.get("brand", "")).strip()
                 n = str(r.get("name", "")).strip()
                 sz = str(r.get("size", "")).strip()
-                pr = int(r.get("price", 0) or 0)
-                qty = int(r.get("stock", 0) or 0)
+                pr = max(0, _safe_int(r.get("price", 0)))
+                qty = max(0, _safe_int(r.get("stock", 0)))
                 inc = bool(r.get("isIncoming", False))
                 itype = _infer_type(n, sz)
                 items.append({
@@ -131,26 +151,31 @@ def _load_items(force: bool = False) -> list[dict]:
     return items
 
 
-def _push_item_update(item: dict):
+def _push_item_update(item: dict, new_qty: int, new_incoming: bool) -> bool:
+    """구글 시트 반영이 성공한 경우에만 메모리 상태를 업데이트 (실패 시 화면 불일치 방지)"""
     if not sheet_api.is_configured():
         st.warning("Secrets 미설정 상태라 시트에 반영되지 않았습니다.")
-        return
+        return False
     try:
         sheet_api.update_cigar_item(
             brand=item["brand"],
             name=item["name"],
-            qty=item["qty"],
-            is_incoming=item["isIncoming"],
+            qty=new_qty,
+            is_incoming=new_incoming,
         )
-        st.toast(f"☁️ '{item['name']}' 시트 반영 완료 (수량 {item['qty']}개 / {'입고예정' if item['isIncoming'] else '실물완료'})")
+        item["qty"] = new_qty
+        item["isIncoming"] = new_incoming
+        st.toast(f"☁️ '{item['name']}' 시트 반영 완료 (수량 {new_qty}개 / {'입고예정' if new_incoming else '실물완료'})")
+        return True
     except Exception as e:
-        st.error(f"시트 반영 실패: {e}")
+        st.error(f"시트 반영 실패 (변경 취소됨): {e}")
+        return False
 
 
 def _diagnose_lines(items: list[dict], th: dict) -> list[dict]:
     """각 핵심 라인(저가/데일리/중상급/프리미엄/릴로/마일드/미디엄/풀바디)별 실물 및 입고예정 진단"""
     phys = [x for x in items if not x["isIncoming"] and x["qty"] > 0]
-    inc = [x for x in items if x["isIncoming"] and x["qty"] > 0]
+    inc = [x for x in items if x["isIncoming"]]
 
     phys_singles = [x for x in phys if x["type"] == "단품"]
     inc_singles = [x for x in inc if x["type"] == "단품"]
@@ -161,7 +186,7 @@ def _diagnose_lines(items: list[dict], th: dict) -> list[dict]:
         p_sku = len(p_list)
         i_qty = sum(x["qty"] for x in i_list)
         i_sku = len(i_list)
-        target = max(1, int(th.get(key, 10)))
+        target = max(1, _safe_int(th.get(key, 10), 10))
         share_pct = round((p_qty / total_single_qty) * 100, 1) if show_share else None
 
         if p_qty < target:
@@ -244,20 +269,17 @@ def _render_item_row(item: dict, key_prefix: str):
 
         b_m, b_q, b_p = c3.columns([1, 1.3, 1])
         if b_m.button("➖", key=f"{key_prefix}_m_{item['id']}", use_container_width=True):
-            item["qty"] = max(0, item["qty"] - 1)
-            _push_item_update(item)
-            st.rerun()
+            if _push_item_update(item, max(0, item["qty"] - 1), item["isIncoming"]):
+                st.rerun()
         b_q.markdown(f"<div style='text-align:center;font-weight:700;padding-top:6px'>{item['qty']}개</div>", unsafe_allow_html=True)
         if b_p.button("➕", key=f"{key_prefix}_p_{item['id']}", use_container_width=True):
-            item["qty"] += 1
-            _push_item_update(item)
-            st.rerun()
+            if _push_item_update(item, item["qty"] + 1, item["isIncoming"]):
+                st.rerun()
 
         toggle_lbl = "✅ 실물입고 완료" if item["isIncoming"] else "🔴 입고예정 표시"
         if c4.button(toggle_lbl, key=f"{key_prefix}_inc_{item['id']}", use_container_width=True):
-            item["isIncoming"] = not item["isIncoming"]
-            _push_item_update(item)
-            st.rerun()
+            if _push_item_update(item, item["qty"], not item["isIncoming"]):
+                st.rerun()
 
         c5.write(f"단가: {item['price']:,}원")
 
@@ -265,6 +287,7 @@ def _render_item_row(item: dict, key_prefix: str):
 def render():
     items = _load_items()
     th = _load_thresholds()
+    th_ver = int(st.session_state.get("cigar_th_ver", 0))
 
     h1, h2, h3 = st.columns([5.2, 1.4, 1.4])
     with h1:
@@ -272,10 +295,16 @@ def render():
     with h2:
         with st.popover("⚙️ 부족 기준", use_container_width=True):
             st.caption("라인별 최소 보유 기준 (미만 시 부족 경보)")
-            with st.form("cigar_th_form"):
+            with st.form(f"cigar_th_form_{th_ver}"):
                 new_th = {}
                 for k, lbl, _ in LINE_META:
-                    new_th[k] = st.number_input(lbl, min_value=1, max_value=200, value=int(th.get(k, 10)), key=f"th_{k}")
+                    new_th[k] = st.number_input(
+                        lbl,
+                        min_value=1,
+                        max_value=200,
+                        value=int(th.get(k, 10)),
+                        key=f"th_{k}_{th_ver}",
+                    )
                 if st.form_submit_button("기준 저장", type="primary", use_container_width=True):
                     _save_thresholds(new_th)
                     st.rerun()
@@ -290,7 +319,7 @@ def render():
         return
 
     in_stock = [x for x in items if not x["isIncoming"] and x["qty"] > 0]
-    incoming = [x for x in items if x["isIncoming"] and x["qty"] > 0]
+    incoming = [x for x in items if x["isIncoming"]]
     urgent_one = [x for x in items if not x["isIncoming"] and x["qty"] == 1]
 
     # 1. 상단 4개 핵심 숫자 요약
@@ -330,7 +359,6 @@ def render():
                     f"/ 기준({d['target']}개) 근접{inc_txt}"
                 )
 
-        # 품절 임박(1개비) & 입고예정 요약 메시지
         if urgent_one:
             brand_cnt = {}
             for x in urgent_one:
@@ -342,7 +370,7 @@ def render():
             ok_summary = " · ".join(f"{d['label'].split(' ')[0]}({d['physQty']}개)" for d in ok_lines)
             st.caption(f"🟢 기준 충족(정상): {ok_summary}")
 
-    # 빠른 액션 접힘 1: 입고 예정 도착 처리 (입고 예정 품목이 있을 때만 표시)
+    # 빠른 액션 접힘 1: 입고 예정 도착 처리 (수량 0 포함 빨간 셀 전체 일관 표시)
     if incoming:
         with st.expander(f"🔴 입고 예정 도착 대기 ({len(incoming)}종 · 총 {sum(x['qty'] for x in incoming)}개) — 도착 시 원클릭 완료", expanded=False):
             for item in incoming:

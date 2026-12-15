@@ -12,6 +12,29 @@ def _get_creds():
     return url, token
 
 
+def _parse_json_response(res: requests.Response, label: str) -> dict:
+    try:
+        res.raise_for_status()
+    except requests.HTTPError as e:
+        raise RuntimeError(f"구글 시트 서버 응답 오류 ({label} HTTP {res.status_code}): {e}") from e
+
+    try:
+        data = res.json()
+    except ValueError as e:
+        snippet = (res.text or "").strip()[:120].replace("\n", " ")
+        if "<html" in snippet.lower() or "<!doctype" in snippet.lower():
+            raise RuntimeError(
+                f"Apps Script가 JSON 대신 HTML 페이지를 반환했습니다 ({label}). "
+                "웹 앱 배포 권한('모든 사용자') 또는 BRIDGE_URL(/exec)을 확인해 주세요."
+            ) from e
+        raise RuntimeError(f"구글 시트 응답 JSON 파싱 실패 ({label}): {snippet}") from e
+
+    if not isinstance(data, dict) or not data.get("ok"):
+        err_msg = data.get("error", f"Apps Script {label} 오류") if isinstance(data, dict) else str(data)
+        raise RuntimeError(err_msg)
+    return data
+
+
 def bridge_get(action: str, params: dict | None = None) -> dict:
     url, token = _get_creds()
     if not url or not token:
@@ -19,12 +42,11 @@ def bridge_get(action: str, params: dict | None = None) -> dict:
     q = {"action": action, "token": token}
     if params:
         q.update(params)
-    res = requests.get(url, params=q, timeout=15)
-    res.raise_for_status()
-    data = res.json()
-    if not data.get("ok"):
-        raise RuntimeError(data.get("error", "Apps Script GET 오류"))
-    return data
+    try:
+        res = requests.get(url, params=q, timeout=15)
+    except requests.RequestException as e:
+        raise RuntimeError(f"구글 시트 연결 실패 (GET {action}): {e}") from e
+    return _parse_json_response(res, f"GET {action}")
 
 
 def bridge_post(payload: dict) -> dict:
@@ -33,17 +55,17 @@ def bridge_post(payload: dict) -> dict:
         raise RuntimeError("Streamlit Secrets에 BRIDGE_URL과 BRIDGE_TOKEN이 설정되지 않았습니다.")
     body = dict(payload)
     body["token"] = token
-    res = requests.post(
-        url,
-        json=body,
-        headers={"Content-Type": "text/plain;charset=utf-8"},
-        timeout=20,
-    )
-    res.raise_for_status()
-    data = res.json()
-    if not data.get("ok"):
-        raise RuntimeError(data.get("error", "Apps Script POST 오류"))
-    return data
+    action = str(body.get("action", "unknown"))
+    try:
+        res = requests.post(
+            url,
+            json=body,
+            headers={"Content-Type": "text/plain;charset=utf-8"},
+            timeout=20,
+        )
+    except requests.RequestException as e:
+        raise RuntimeError(f"구글 시트 저장 통신 실패 (POST {action}): {e}") from e
+    return _parse_json_response(res, f"POST {action}")
 
 
 def get_kv(key: str):

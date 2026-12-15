@@ -158,6 +158,34 @@ def _clone_default_routines() -> list[dict]:
     ]
 
 
+def _empty_day_log() -> dict:
+    return {
+        "sleeps": [],
+        "meals": [],
+        "cigars": 0,
+        "cigarillos": 0,
+        "cigarMemo": "",
+        "exerciseChecks": {},
+        "exercises": [],
+        "memo": "",
+    }
+
+
+def _has_any_log_data(log: dict | None) -> bool:
+    if not isinstance(log, dict):
+        return False
+    if log.get("sleeps") or log.get("meals") or log.get("exercises"):
+        return True
+    if int(log.get("cigars", 0) or 0) > 0 or int(log.get("cigarillos", 0) or 0) > 0:
+        return True
+    if (log.get("cigarMemo") or "").strip() or (log.get("memo") or "").strip():
+        return True
+    ex_chk = log.get("exerciseChecks") or {}
+    if isinstance(ex_chk, dict) and any(bool(v) for v in ex_chk.values()):
+        return True
+    return False
+
+
 def _default_state() -> dict:
     return {
         "dailyLogs": {},
@@ -168,53 +196,72 @@ def _default_state() -> dict:
     }
 
 
-def _get_routines(state: dict) -> list[dict]:
-    routines = state.get("exerciseRoutines")
+def _normalize_routines(routines) -> tuple[list[dict], bool]:
+    """레거시 유산소/플랭크 항목을 중복 없이 바이시클 크런치로 교체하고 ID 유일성 보장"""
     if not isinstance(routines, list) or len(routines) == 0:
-        routines = _clone_default_routines()
-        state["exerciseRoutines"] = routines
-        return routines
+        return _clone_default_routines(), False
 
-    # 기존 '식후 걷기(rt_wk)' 또는 '플랭크(rt_plk)'가 남아 있으면 수축·이완 코어(바이시클 크런치)로 자동 교체
-    replaced = False
-    for i, r in enumerate(routines):
-        if r.get("id") in ("rt_wk", "rt_plk"):
-            routines[i] = {
+    changed = False
+    out = []
+    seen_ids = set()
+    for r in routines:
+        if not isinstance(r, dict):
+            changed = True
+            continue
+        rid = str(r.get("id") or "")
+        if rid in ("rt_wk", "rt_plk"):
+            changed = True
+            if "rt_cr" in seen_ids:
+                continue
+            r = {
                 "id": "rt_cr",
                 "name": "바이시클 크런치 (코어 수축·이완)",
                 "target": "20회 × 3세트",
                 "tags": ["체중감량", "성기능개선"],
                 "minutes": 5,
             }
-            replaced = True
-    if replaced:
-        state["exerciseRoutines"] = routines
+            rid = "rt_cr"
+        if not rid or rid in seen_ids:
+            rid = f"rt_{len(out)}_{int(time.time()*1000) % 10000}"
+            r = dict(r)
+            r["id"] = rid
+            changed = True
+        seen_ids.add(rid)
+        out.append(r)
+
+    if not out:
+        return _clone_default_routines(), True
+    return out, changed
+
+
+def _get_routines(state: dict) -> list[dict]:
+    routines, changed = _normalize_routines(state.get("exerciseRoutines"))
+    state["exerciseRoutines"] = routines
     return routines
 
 
-def _get_day_log(state: dict, d_str: str) -> dict:
-    logs = state.setdefault("dailyLogs", {})
-    if d_str not in logs or not isinstance(logs[d_str], dict):
-        logs[d_str] = {
-            "sleeps": [],
-            "meals": [],
-            "cigars": 0,
-            "cigarillos": 0,
-            "cigarMemo": "",
-            "exerciseChecks": {},
-            "exercises": [],
-            "memo": "",
-        }
-    log = logs[d_str]
-    log.setdefault("sleeps", [])
-    log.setdefault("meals", [])
-    log.setdefault("cigars", 0)
-    log.setdefault("cigarillos", 0)
-    log.setdefault("cigarMemo", "")
+def _peek_day_log(state: dict, d_str: str) -> dict:
+    """읽기 전용: state['dailyLogs']에 빈 날짜를 억지로 생성하지 않음"""
+    raw = (state.get("dailyLogs") or {}).get(d_str)
+    if not isinstance(raw, dict):
+        return _empty_day_log()
+    log = _empty_day_log()
+    log.update(raw)
     if not isinstance(log.get("exerciseChecks"), dict):
         log["exerciseChecks"] = {}
-    log.setdefault("exercises", [])
-    log.setdefault("memo", "")
+    return log
+
+
+def _ensure_day_log(state: dict, d_str: str) -> dict:
+    """쓰기 전용: 실제 기록이 발생할 때만 dailyLogs[d_str]에 등록"""
+    logs = state.setdefault("dailyLogs", {})
+    if d_str not in logs or not isinstance(logs[d_str], dict):
+        logs[d_str] = _empty_day_log()
+    log = logs[d_str]
+    for k, v in _empty_day_log().items():
+        log.setdefault(k, v)
+    if not isinstance(log.get("exerciseChecks"), dict):
+        log["exerciseChecks"] = {}
     return log
 
 
@@ -230,17 +277,14 @@ def _classify_meal(meal: dict) -> tuple[str, str]:
 
     text = f"{meal.get('menu', '')} {meal.get('note', '')}"
 
-    # 1) 건강한/중립 복합 표현(포미토마토주스, 위트빵, 레드와인식초, 제로콜라 등) 먼저 마스킹
     compound_hits = CLEAN_COMPOUND_RE.findall(text)
     masked_text = CLEAN_COMPOUND_RE.sub(" ", text)
     masked_text = NEUTRAL_COMPOUND_RE.sub(" ", masked_text)
 
-    # 2) 마스킹된 텍스트에서 주의 식품 탐지
     warn_hits = WARN_FOOD_RE.findall(masked_text)
     if warn_hits:
         return "warn", f"주의감지({warn_hits[0]})"
 
-    # 3) 클린 복합 표현 또는 일반 클린 식품 탐지
     if compound_hits:
         return "clean", f"클린감지({compound_hits[0]})"
 
@@ -252,7 +296,7 @@ def _classify_meal(meal: dict) -> tuple[str, str]:
 
 
 def _sleep_stats(state: dict, d_str: str) -> dict:
-    log = _get_day_log(state, d_str)
+    log = _peek_day_log(state, d_str)
     sleeps = log.get("sleeps", [])
     total = sum(_calc_sleep_min(s.get("start", "00:00"), s.get("end", "00:00")) for s in sleeps)
     has_main = any(s.get("type") == "본수면" for s in sleeps)
@@ -262,7 +306,7 @@ def _sleep_stats(state: dict, d_str: str) -> dict:
 
 
 def _fasting_stats(state: dict, d_str: str) -> dict:
-    log = _get_day_log(state, d_str)
+    log = _peek_day_log(state, d_str)
     caloric = sorted(
         [m for m in log.get("meals", []) if not m.get("isFastingKeep")],
         key=lambda x: _time_to_min(x.get("time", "00:00")),
@@ -277,7 +321,7 @@ def _fasting_stats(state: dict, d_str: str) -> dict:
     next_end = f"{next_min // 60:02d}:{next_min % 60:02d}"
 
     prev_d = (date.fromisoformat(d_str) - timedelta(days=1)).isoformat()
-    prev_log = state.get("dailyLogs", {}).get(prev_d, {})
+    prev_log = _peek_day_log(state, prev_d)
     prev_cal = sorted(
         [m for m in prev_log.get("meals", []) if not m.get("isFastingKeep")],
         key=lambda x: _time_to_min(x.get("time", "00:00")),
@@ -292,7 +336,7 @@ def _fasting_stats(state: dict, d_str: str) -> dict:
 
 
 def _exercise_stats(state: dict, d_str: str) -> dict:
-    log = _get_day_log(state, d_str)
+    log = _peek_day_log(state, d_str)
     routines = _get_routines(state)
     checks = log.get("exerciseChecks", {})
 
@@ -323,7 +367,7 @@ def _evaluate_day(state: dict, d_str: str) -> dict:
     is_today = (d_str == today_s)
     now_min = now.hour * 60 + now.minute
 
-    log = _get_day_log(state, d_str)
+    log = _peek_day_log(state, d_str)
     s_stat = _sleep_stats(state, d_str)
     f_stat = _fasting_stats(state, d_str)
     ex_stat = _exercise_stats(state, d_str)
@@ -334,7 +378,8 @@ def _evaluate_day(state: dict, d_str: str) -> dict:
         [m for m in log.get("meals", []) if not m.get("isFastingKeep")],
         key=lambda x: _time_to_min(x.get("time", "00:00")),
     )
-    within_8h = (f_stat["eatingWindowMin"] is not None and f_stat["eatingWindowMin"] <= 480 and len(caloric) >= 2)
+    # 1일 1식(len==1, window==0)도 8시간 식사창 이내로 정상 인정
+    within_8h = (f_stat["eatingWindowMin"] is not None and f_stat["eatingWindowMin"] <= 480 and len(caloric) >= 1)
 
     # 1) 수면 (30점)
     if s_stat["count"] == 0:
@@ -386,9 +431,17 @@ def _evaluate_day(state: dict, d_str: str) -> dict:
 
         diet_score = max(6, min(35, fast_pts + food_pts))
         diet_note = f"단식 {fast_pts}/15 · 음식 {food_pts}/20"
+        if late_meal:
+            rhythm_lbl = "22시 이후 야식 감점"
+        elif within_8h and len(caloric) == 1:
+            rhythm_lbl = "1일 1식 (단식창 유지)"
+        elif within_8h:
+            rhythm_lbl = "16:8 달성"
+        else:
+            rhythm_lbl = "일반 리듬"
+
         diet_breakdown = (
-            f"단식·시간창 **{fast_pts}/15점** "
-            f"({'16:8 달성' if within_8h else ('22시 이후 야식 감점' if late_meal else '일반 리듬')}) + "
+            f"단식·시간창 **{fast_pts}/15점** ({rhythm_lbl}) + "
             f"음식 품질 **{food_pts}/20점** "
             f"(🟢클린 {clean_cnt} · 🟡일반 {normal_cnt} · 🔴주의 {warn_cnt})"
         )
@@ -464,34 +517,65 @@ def _evaluate_day(state: dict, d_str: str) -> dict:
     }
 
 
+def _bump_reload_ver():
+    st.session_state["health_reload_ver"] = int(st.session_state.get("health_reload_ver", 0)) + 1
+
+
+def _normalize_state(raw: dict | None) -> tuple[dict, bool]:
+    state = _default_state()
+    if isinstance(raw, dict):
+        for k in state:
+            if k in raw and raw[k] is not None:
+                state[k] = raw[k]
+    if not isinstance(state.get("dailyLogs"), dict):
+        state["dailyLogs"] = {}
+    if not isinstance(state.get("weightLogs"), list):
+        state["weightLogs"] = []
+    if not isinstance(state.get("checkups"), list):
+        state["checkups"] = []
+    routines, changed = _normalize_routines(state.get("exerciseRoutines"))
+    state["exerciseRoutines"] = routines
+    return state, changed
+
+
 def _load_state(force: bool = False) -> dict:
     if "health_state" in st.session_state and not force:
         return st.session_state["health_state"]
 
-    state = _default_state()
+    remote = None
     if sheet_api.is_configured():
         try:
             remote = sheet_api.get_kv("health")
-            if isinstance(remote, dict):
-                for k in state:
-                    if k in remote and remote[k] is not None:
-                        state[k] = remote[k]
         except Exception as e:
             st.warning(f"구글 시트에서 건강 데이터를 불러오지 못했습니다: {e}")
 
-    _get_routines(state)
+    state, routines_migrated = _normalize_state(remote)
     st.session_state["health_state"] = state
+    if force:
+        _bump_reload_ver()
+    if routines_migrated and remote is not None and sheet_api.is_configured():
+        # 레거시 루틴 교체 시 시트에도 조용히 동기화
+        try:
+            _save_state(state, "홈트 루틴이 최신 구성으로 자동 업데이트되었습니다.", quiet=True)
+        except Exception:
+            pass
     return state
 
 
-def _save_state(state: dict, msg: str = "건강 기록이 구글 시트에 저장되었습니다."):
+def _save_state(state: dict, msg: str = "건강 기록이 구글 시트에 저장되었습니다.", quiet: bool = False):
+    # 아무 기록도 없는 빈 날짜는 정리해서 시트/일간요약 오염 방지
+    clean_logs = {
+        d_str: l for d_str, l in (state.get("dailyLogs") or {}).items()
+        if _has_any_log_data(l)
+    }
+    state["dailyLogs"] = clean_logs
     state["updatedAt"] = int(time.time() * 1000)
     st.session_state["health_state"] = state
     if sheet_api.is_configured():
         try:
             daily_rows = []
-            for d_str in sorted(state.get("dailyLogs", {}).keys(), reverse=True):
-                l = _get_day_log(state, d_str)
+            for d_str in sorted(clean_logs.keys(), reverse=True):
+                l = _peek_day_log(state, d_str)
                 ev = _evaluate_day(state, d_str)
                 s_stat = _sleep_stats(state, d_str)
                 ex_s = _exercise_stats(state, d_str)
@@ -510,11 +594,24 @@ def _save_state(state: dict, msg: str = "건강 기록이 구글 시트에 저�
                     l.get("memo", ""),
                 ])
             sheet_api.set_health(state, daily_rows)
-            st.toast(f"☁️ {msg}")
+            if not quiet:
+                st.toast(f"☁️ {msg}")
         except Exception as e:
-            st.error(f"시트 저장 실패: {e}")
+            if not quiet:
+                st.error(f"시트 저장 실패: {e}")
     else:
-        st.toast("로컬 세션에 저장되었습니다.")
+        if not quiet:
+            st.toast("로컬 세션에 저장되었습니다.")
+
+
+# -------------------- 날짜 이동 콜백 --------------------
+def _cb_shift_health_date(delta_days: int):
+    cur = st.session_state.get("health_sel_date", _now_kst().date())
+    st.session_state["health_sel_date"] = cur + timedelta(days=delta_days)
+
+
+def _cb_set_health_date(target_d: date):
+    st.session_state["health_sel_date"] = target_d
 
 
 def render():
@@ -523,6 +620,10 @@ def render():
 
     if "health_sel_date" not in st.session_state:
         st.session_state["health_sel_date"] = today_d
+    if "health_reload_ver" not in st.session_state:
+        st.session_state["health_reload_ver"] = 0
+
+    rver = st.session_state["health_reload_ver"]
 
     h1, h2 = st.columns([6, 1.5])
     with h1:
@@ -541,25 +642,17 @@ def render():
 
     # ==================== TAB 1: 일간 기록 ====================
     with tab_daily:
+        n1, n2, n3, n4, n5 = st.columns([1, 1, 1, 1.8, 3.2])
+        n1.button("◀ 어제", key="h_prev", on_click=_cb_shift_health_date, args=(-1,), use_container_width=True)
+        n2.button("오늘", key="h_today", on_click=_cb_set_health_date, args=(today_d,), use_container_width=True)
+        n3.button("내일 ▶", key="h_next", on_click=_cb_shift_health_date, args=(1,), use_container_width=True)
+        n4.date_input("날짜 이동", label_visibility="collapsed", key="health_sel_date")
+
         sel_d: date = st.session_state["health_sel_date"]
         sel_str = sel_d.isoformat()
-        log = _get_day_log(state, sel_str)
+        log = _peek_day_log(state, sel_str)
         routines = _get_routines(state)
 
-        n1, n2, n3, n4, n5 = st.columns([1, 1, 1, 1.8, 3.2])
-        if n1.button("◀ 어제", key="h_prev", use_container_width=True):
-            st.session_state["health_sel_date"] = sel_d - timedelta(days=1)
-            st.rerun()
-        if n2.button("오늘", key="h_today", use_container_width=True):
-            st.session_state["health_sel_date"] = today_d
-            st.rerun()
-        if n3.button("내일 ▶", key="h_next", use_container_width=True):
-            st.session_state["health_sel_date"] = sel_d + timedelta(days=1)
-            st.rerun()
-        picked = n4.date_input("날짜 이동", value=sel_d, label_visibility="collapsed", key="h_date_pick")
-        if picked != sel_d:
-            st.session_state["health_sel_date"] = picked
-            st.rerun()
         n5.markdown(f"#### {sel_d.year}-{sel_d.month:02d}-{sel_d.day:02d} ({DAY_KO[sel_d.weekday()]})")
 
         # 100점 평가 카드
@@ -587,7 +680,8 @@ def render():
                     sc1, sc2 = st.columns([5, 1])
                     sc1.write(f"• **[{s.get('type', '본수면')}]** {s.get('start')} ~ {s.get('end')} (`{_fmt_hm(dur)}`)")
                     if sc2.button("삭제", key=f"del_slp_{sel_str}_{idx}", use_container_width=True):
-                        log["sleeps"].pop(idx)
+                        wlog = _ensure_day_log(state, sel_str)
+                        wlog["sleeps"].pop(idx)
                         _save_state(state, "수면 기록을 삭제했습니다.")
                         st.rerun()
 
@@ -597,7 +691,8 @@ def render():
                     s_start = c2.text_input("취침 (HH:MM)", value="01:30")
                     s_end = c3.text_input("기상 (HH:MM)", value="08:30")
                     if st.form_submit_button("수면 추가", use_container_width=True):
-                        log["sleeps"].append({"type": s_type, "start": s_start.strip(), "end": s_end.strip()})
+                        wlog = _ensure_day_log(state, sel_str)
+                        wlog["sleeps"].append({"type": s_type, "start": s_start.strip(), "end": s_end.strip()})
                         _save_state(state, "수면 기록을 저장했습니다.")
                         st.rerun()
 
@@ -614,26 +709,30 @@ def render():
                     st.caption("🚬 시가 (Cigar)")
                     ca1, ca2, ca3 = st.columns([1, 1.3, 1])
                     if ca1.button("➖", key=f"cig_m_{sel_str}", use_container_width=True):
-                        log["cigars"] = max(0, cigars - 1)
-                        _save_state(state, f"시가 {log['cigars']}개비로 저장했습니다.")
+                        wlog = _ensure_day_log(state, sel_str)
+                        wlog["cigars"] = max(0, cigars - 1)
+                        _save_state(state, f"시가 {wlog['cigars']}개비로 저장했습니다.")
                         st.rerun()
                     ca2.markdown(f"<div style='text-align:center;font-weight:700;padding-top:6px'>{cigars}개비</div>", unsafe_allow_html=True)
                     if ca3.button("➕", key=f"cig_p_{sel_str}", use_container_width=True):
-                        log["cigars"] = cigars + 1
-                        _save_state(state, f"시가 {log['cigars']}개비로 저장했습니다.")
+                        wlog = _ensure_day_log(state, sel_str)
+                        wlog["cigars"] = cigars + 1
+                        _save_state(state, f"시가 {wlog['cigars']}개비로 저장했습니다.")
                         st.rerun()
 
                 with sc_b:
                     st.caption("🍂 시가릴로 (Cigarillo)")
                     cb1, cb2, cb3 = st.columns([1, 1.3, 1])
                     if cb1.button("➖", key=f"cgr_m_{sel_str}", use_container_width=True):
-                        log["cigarillos"] = max(0, cigarillos - 1)
-                        _save_state(state, f"시가릴로 {log['cigarillos']}개비로 저장했습니다.")
+                        wlog = _ensure_day_log(state, sel_str)
+                        wlog["cigarillos"] = max(0, cigarillos - 1)
+                        _save_state(state, f"시가릴로 {wlog['cigarillos']}개비로 저장했습니다.")
                         st.rerun()
                     cb2.markdown(f"<div style='text-align:center;font-weight:700;padding-top:6px'>{cigarillos}개비</div>", unsafe_allow_html=True)
                     if cb3.button("➕", key=f"cgr_p_{sel_str}", use_container_width=True):
-                        log["cigarillos"] = cigarillos + 1
-                        _save_state(state, f"시가릴로 {log['cigarillos']}개비로 저장했습니다.")
+                        wlog = _ensure_day_log(state, sel_str)
+                        wlog["cigarillos"] = cigarillos + 1
+                        _save_state(state, f"시가릴로 {wlog['cigarillos']}개비로 저장했습니다.")
                         st.rerun()
 
                 cm1, cm2 = st.columns([4.2, 1.2])
@@ -642,10 +741,11 @@ def render():
                     value=log.get("cigarMemo", ""),
                     placeholder="예: 다비도프 처칠 1 / 시가릴로 틴 1",
                     label_visibility="collapsed",
-                    key=f"cigmemo_{sel_str}",
+                    key=f"cigmemo_{sel_str}_{rver}",
                 )
                 if cm2.button("메모저장", key=f"save_cm_{sel_str}", use_container_width=True):
-                    log["cigarMemo"] = cm_in.strip()
+                    wlog = _ensure_day_log(state, sel_str)
+                    wlog["cigarMemo"] = cm_in.strip()
                     _save_state(state, "시가 메모를 저장했습니다.")
                     st.rerun()
 
@@ -676,9 +776,10 @@ def render():
                     for r in todo_list:
                         tag_str = " · ".join(r.get("tags") or [])
                         lbl = f"**{r['name']}** — {r.get('target', '')}  `{tag_str}`"
-                        nv = st.checkbox(lbl, value=False, key=f"exchk_{sel_str}_{r['id']}")
+                        nv = st.checkbox(lbl, value=False, key=f"exchk_{sel_str}_{r['id']}_{rver}")
                         if nv:
-                            checks[r["id"]] = True
+                            wlog = _ensure_day_log(state, sel_str)
+                            wlog["exerciseChecks"][r["id"]] = True
                             changed_ex = True
 
                 if done_list:
@@ -687,18 +788,20 @@ def render():
                             for r in done_list:
                                 tag_str = " · ".join(r.get("tags") or [])
                                 lbl = f"~~{r['name']} ({r.get('target', '')})~~  `{tag_str}`"
-                                nv = st.checkbox(lbl, value=True, key=f"exdone_{sel_str}_{r['id']}")
+                                nv = st.checkbox(lbl, value=True, key=f"exdone_{sel_str}_{r['id']}_{rver}")
                                 if not nv:
-                                    checks[r["id"]] = False
+                                    wlog = _ensure_day_log(state, sel_str)
+                                    wlog["exerciseChecks"][r["id"]] = False
                                     changed_ex = True
                     else:
                         st.divider()
                         for r in done_list:
                             tag_str = " · ".join(r.get("tags") or [])
                             lbl = f"~~{r['name']} ({r.get('target', '')})~~ ✅ `{tag_str}`"
-                            nv = st.checkbox(lbl, value=True, key=f"exdone_v_{sel_str}_{r['id']}")
+                            nv = st.checkbox(lbl, value=True, key=f"exdone_v_{sel_str}_{r['id']}_{rver}")
                             if not nv:
-                                checks[r["id"]] = False
+                                wlog = _ensure_day_log(state, sel_str)
+                                wlog["exerciseChecks"][r["id"]] = False
                                 changed_ex = True
 
                 if changed_ex:
@@ -753,7 +856,8 @@ def render():
                     if q_cols[q_idx % 2].button(q_lbl, key=f"qm_{sel_str}_{q_idx}", use_container_width=True):
                         now_hhmm = _now_kst().strftime("%H:%M")
                         is_fast = (q_qual == "fasting")
-                        log["meals"].append({
+                        wlog = _ensure_day_log(state, sel_str)
+                        wlog["meals"].append({
                             "time": now_hhmm,
                             "menu": q_menu,
                             "isFastingKeep": is_fast,
@@ -773,11 +877,13 @@ def render():
                     mc1.write(f"• **{m.get('time')}** {badge_icon.get(g_code, '🟡')} {m.get('menu')}  `{g_reason}`")
                     if not m.get("isFastingKeep"):
                         if mc2.button("🔄", key=f"tog_meal_{sel_str}_{orig_idx}", help="클린(🟢)→일반(🟡)→주의(🔴) 등급 수동 전환", use_container_width=True):
-                            m["quality"] = cycle_next.get(g_code, "clean")
+                            wlog = _ensure_day_log(state, sel_str)
+                            wlog["meals"][orig_idx]["quality"] = cycle_next.get(g_code, "clean")
                             _save_state(state, "식사 등급을 변경했습니다.")
                             st.rerun()
                     if mc3.button("삭제", key=f"del_meal_{sel_str}_{orig_idx}", use_container_width=True):
-                        log["meals"].pop(orig_idx)
+                        wlog = _ensure_day_log(state, sel_str)
+                        wlog["meals"].pop(orig_idx)
                         _save_state(state, "식사 기록을 삭제했습니다.")
                         st.rerun()
 
@@ -794,7 +900,8 @@ def render():
                     m_fast = c4.checkbox("단식 유지 (블랙커피·물 등 0kcal)", value=False)
                     if st.form_submit_button("식사 추가", type="primary", use_container_width=True):
                         if m_menu.strip():
-                            log["meals"].append({
+                            wlog = _ensure_day_log(state, sel_str)
+                            wlog["meals"].append({
                                 "time": m_time.strip(),
                                 "menu": m_menu.strip(),
                                 "isFastingKeep": bool(m_fast),
@@ -807,9 +914,16 @@ def render():
             # 일간 메모
             with st.container(border=True):
                 st.markdown("**📝 오늘 컨디션 메모**")
-                memo_in = st.text_area("메모", value=log.get("memo", ""), height=90, label_visibility="collapsed", key=f"memo_{sel_str}")
+                memo_in = st.text_area(
+                    "메모",
+                    value=log.get("memo", ""),
+                    height=90,
+                    label_visibility="collapsed",
+                    key=f"memo_{sel_str}_{rver}",
+                )
                 if st.button("메모 저장", key=f"save_memo_{sel_str}", use_container_width=True):
-                    log["memo"] = memo_in
+                    wlog = _ensure_day_log(state, sel_str)
+                    wlog["memo"] = memo_in
                     _save_state(state, "컨디션 메모를 저장했습니다.")
                     st.rerun()
 
@@ -821,7 +935,7 @@ def render():
             ev = _evaluate_day(state, ds)
             ss = _sleep_stats(state, ds)
             ex_s = _exercise_stats(state, ds)
-            l = _get_day_log(state, ds)
+            l = _peek_day_log(state, ds)
             rows.append({
                 "날짜": ds[5:],
                 "종합점수": ev["total"],
@@ -869,7 +983,7 @@ def render():
                 bf = f" · 체지방 {item['bodyFat']}%" if item.get("bodyFat") else ""
                 nt = f" ({item['note']})" if item.get("note") else ""
                 wc1.write(f"**{item['date']}** — `{item['weight']} kg`{bf}{nt}")
-                if wc2.button("삭제", key=f"del_w_{item['date']}", use_container_width=True):
+                if wc2.button("삭제", key=f"del_w_{item['date']}_{idx}", use_container_width=True):
                     state["weightLogs"].pop(idx)
                     _save_state(state, "체중 기록을 삭제했습니다.")
                     st.rerun()
@@ -917,8 +1031,12 @@ def render():
         )
         up_h = st.file_uploader("📤 기존 건강 JSON 백업 불러오기", type=["json"], key="health_json_up")
         if up_h is not None and st.button("시트에 덮어쓰기 복원", key="health_restore_btn"):
-            loaded = json.load(up_h)
-            if isinstance(loaded, dict):
-                state.update(loaded)
-                _save_state(state, "건강 JSON 데이터를 복원하여 시트에 저장했습니다.")
-                st.rerun()
+            try:
+                loaded = json.load(up_h)
+                if isinstance(loaded, dict):
+                    norm, _ = _normalize_state(loaded)
+                    _bump_reload_ver()
+                    _save_state(norm, "건강 JSON 데이터를 복원하여 시트에 저장했습니다.")
+                    st.rerun()
+            except Exception as e:
+                st.error(f"JSON 복원 실패: {e}")

@@ -48,26 +48,54 @@ def _default_state() -> dict:
     }
 
 
+def _normalize_state(raw: dict | None) -> dict:
+    state = _default_state()
+    if isinstance(raw, dict):
+        for k in state:
+            if k in raw and raw[k] is not None:
+                state[k] = raw[k]
+    if not isinstance(state.get("personal"), list):
+        state["personal"] = []
+    if not isinstance(state.get("finance"), list):
+        state["finance"] = []
+    acad = state.get("academy")
+    state["academy"] = {str(k): v for k, v in acad.items()} if isinstance(acad, dict) else {str(i): [] for i in range(7)}
+    for i in range(7):
+        state["academy"].setdefault(str(i), [])
+    stus = state.get("students")
+    state["students"] = {str(k): v for k, v in stus.items()} if isinstance(stus, dict) else {str(i): [] for i in range(7)}
+    for i in range(7):
+        state["students"].setdefault(str(i), [])
+    if not isinstance(state.get("studentChecks"), dict):
+        state["studentChecks"] = {}
+    if not isinstance(state.get("absences"), dict):
+        state["absences"] = {}
+    if not isinstance(state.get("gemini"), dict):
+        state["gemini"] = {"anchorDate": _today_str(), "anchorTime": "09:00"}
+    if not isinstance(state.get("blocks"), dict):
+        state["blocks"] = {}
+    return state
+
+
+def _bump_widget_ver():
+    st.session_state["cal_widget_ver"] = int(st.session_state.get("cal_widget_ver", 0)) + 1
+
+
 def _load_state(force: bool = False) -> dict:
     if "cal_state" in st.session_state and not force:
         return st.session_state["cal_state"]
 
-    state = _default_state()
+    remote = None
     if sheet_api.is_configured():
         try:
             remote = sheet_api.get_kv("calendar")
-            if isinstance(remote, dict):
-                for k, v in state.items():
-                    if k in remote and remote[k] is not None:
-                        state[k] = remote[k]
-                state["academy"] = {str(k): v for k, v in state.get("academy", {}).items()}
-                state["students"] = {str(k): v for k, v in state.get("students", {}).items()}
-                if not isinstance(state.get("absences"), dict):
-                    state["absences"] = {}
         except Exception as e:
             st.warning(f"구글 시트에서 캘린더 데이터를 불러오지 못했습니다: {e}")
 
+    state = _normalize_state(remote)
     st.session_state["cal_state"] = state
+    if force:
+        _bump_widget_ver()
     return state
 
 
@@ -95,28 +123,38 @@ def _calc_personal_dday(ev: dict, today_d: date) -> tuple[str, int, bool]:
     if ev_type == "monthly":
         ym = today_d.strftime("%Y-%m")
         done_m = ym in (ev.get("completedMonths") or [])
-        sday = int(ev.get("startDay", 1))
-        eday = int(ev.get("endDay", sday))
-        if not done_m and sday <= today_d.day <= eday:
-            rem = eday - today_d.day
+        sday = max(1, min(31, int(ev.get("startDay", 1) or 1)))
+        eday = max(sday, min(31, int(ev.get("endDay", sday) or sday)))
+        cur_last_day = calendar.monthrange(today_d.year, today_d.month)[1]
+        cur_s = min(sday, cur_last_day)
+        cur_e = min(eday, cur_last_day)
+        if not done_m and cur_s <= today_d.day <= cur_e:
+            rem = cur_e - today_d.day
             return f"진행중 · 마감 {_fmt_dday(rem)}", rem, False
         y, m = today_d.year, today_d.month
-        if done_m or today_d.day > eday:
+        if done_m or today_d.day > cur_e:
             m += 1
             if m > 12:
                 m = 1
                 y += 1
-        target = date(y, m, min(sday, 28))
+        next_last_day = calendar.monthrange(y, m)[1]
+        target = date(y, m, min(sday, next_last_day))
         diff = (target - today_d).days
         label = f"이달 완료 · 다음 {_fmt_dday(diff)}" if done_m else _fmt_dday(diff)
         return label, diff, done_m
 
     if ev_type == "period":
-        end_d = date.fromisoformat(ev.get("endDate", today_d.isoformat()))
+        try:
+            end_d = date.fromisoformat(ev.get("endDate", today_d.isoformat()))
+        except Exception:
+            end_d = today_d
         diff = (end_d - today_d).days
         return f"마감 {_fmt_dday(diff)}", diff, bool(ev.get("done"))
 
-    target = date.fromisoformat(ev.get("date", today_d.isoformat()))
+    try:
+        target = date.fromisoformat(ev.get("date", today_d.isoformat()))
+    except Exception:
+        target = today_d
     diff = (target - today_d).days
     return _fmt_dday(diff), diff, bool(ev.get("done"))
 
@@ -215,9 +253,10 @@ def _get_events_on_date(
                     except Exception:
                         pass
             elif t == "monthly":
-                sday = int(ev.get("startDay", 1))
-                eday = int(ev.get("endDay", sday))
-                if sday <= d.day <= eday:
+                sday = int(ev.get("startDay", 1) or 1)
+                eday = int(ev.get("endDay", sday) or sday)
+                cur_last = calendar.monthrange(d.year, d.month)[1]
+                if min(sday, cur_last) <= d.day <= min(eday, cur_last):
                     done_m = ym in (ev.get("completedMonths") or [])
                     out.append({
                         "kind": "personal",
@@ -259,11 +298,9 @@ def _render_month_grid_html(
 ) -> tuple[str, list[date]]:
     """일~토 7열 월간 달력 HTML 생성 및 해당 월 일정이 있는 날짜 목록 반환"""
     first_day = date(year, month, 1)
-    # Sunday = 0 .. Saturday = 6
     first_sun_offset = (first_day.weekday() + 1) % 7
     grid_start = first_day - timedelta(days=first_sun_offset)
 
-    # Calculate how many weeks are needed (5 or 6 rows)
     days_in_month = calendar.monthrange(year, month)[1]
     total_cells = 35 if (first_sun_offset + days_in_month) <= 35 else 42
 
@@ -313,7 +350,7 @@ def _render_month_grid_html(
         is_other = (d.month != month)
         is_today = (d == today_d)
         is_sel = (d == inspect_d)
-        col_idx = i % 7  # 0=Sun, 6=Sat
+        col_idx = i % 7
 
         cell_cls = ["mcal-cell"]
         if is_other:
@@ -335,7 +372,6 @@ def _render_month_grid_html(
         if not is_other and evs:
             event_dates_in_month.append(d)
 
-        # 학원 수업 시작 시각 간단 표기
         js_dow = PY_TO_JS_DOW[d.weekday()]
         acad_b = state.get("academy", {}).get(js_dow, [])
         acad_hint = f"{acad_b[0]['start']}~" if acad_b else ""
@@ -369,6 +405,49 @@ def _render_month_grid_html(
     return full_html, event_dates_in_month
 
 
+# -------------------- 날짜 이동 콜백 (위젯 상태 충돌 방지) --------------------
+def _cb_shift_today(delta_days: int):
+    cur = st.session_state.get("cal_sel_date", _now_kst().date())
+    st.session_state["cal_sel_date"] = cur + timedelta(days=delta_days)
+
+
+def _cb_set_today(target_d: date, toast_msg: str | None = None):
+    st.session_state["cal_sel_date"] = target_d
+    if toast_msg:
+        st.session_state["cal_pending_toast"] = toast_msg
+
+
+def _cb_shift_month(delta_months: int):
+    vy, vm = st.session_state.get("cal_view_ym", (_now_kst().year, _now_kst().month))
+    m_idx = (vy * 12 + (vm - 1)) + delta_months
+    ny, nm = divmod(m_idx, 12)
+    nm += 1
+    st.session_state["cal_view_ym"] = (ny, nm)
+    st.session_state["cal_inspect_date"] = date(ny, nm, 1)
+
+
+def _cb_set_month_today(today_d: date):
+    st.session_state["cal_view_ym"] = (today_d.year, today_d.month)
+    st.session_state["cal_inspect_date"] = today_d
+
+
+def _cb_on_inspect_date_change():
+    d = st.session_state.get("cal_inspect_date")
+    if isinstance(d, date):
+        st.session_state["cal_view_ym"] = (d.year, d.month)
+
+
+def _cb_on_quick_day_change(sb_key: str):
+    picked = st.session_state.get(sb_key)
+    if picked and picked != "선택...":
+        try:
+            d = date.fromisoformat(picked)
+            st.session_state["cal_inspect_date"] = d
+            st.session_state["cal_view_ym"] = (d.year, d.month)
+        except Exception:
+            pass
+
+
 def render():
     state = _load_state()
     now = _now_kst()
@@ -380,6 +459,14 @@ def render():
         st.session_state["cal_view_ym"] = (today_d.year, today_d.month)
     if "cal_inspect_date" not in st.session_state:
         st.session_state["cal_inspect_date"] = today_d
+    if "cal_widget_ver" not in st.session_state:
+        st.session_state["cal_widget_ver"] = 0
+
+    pending_toast = st.session_state.pop("cal_pending_toast", None)
+    if pending_toast:
+        st.toast(pending_toast)
+
+    wver = st.session_state["cal_widget_ver"]
 
     h1, h2 = st.columns([6, 1.5])
     with h1:
@@ -399,24 +486,16 @@ def render():
 
     # ==================== TAB 1: 오늘 ====================
     with tab_today:
+        n1, n2, n3, n4, n5 = st.columns([1, 1, 1, 1.6, 3.4])
+        n1.button("◀ 어제", key="cal_prev", on_click=_cb_shift_today, args=(-1,), use_container_width=True)
+        n2.button("오늘", key="cal_today_btn", on_click=_cb_set_today, args=(today_d,), use_container_width=True)
+        n3.button("내일 ▶", key="cal_next", on_click=_cb_shift_today, args=(1,), use_container_width=True)
+        n4.date_input("날짜 이동", label_visibility="collapsed", key="cal_sel_date")
+
         sel_d: date = st.session_state["cal_sel_date"]
         sel_str = sel_d.isoformat()
         js_dow = PY_TO_JS_DOW[sel_d.weekday()]
 
-        n1, n2, n3, n4, n5 = st.columns([1, 1, 1, 1.6, 3.4])
-        if n1.button("◀ 어제", key="cal_prev", use_container_width=True):
-            st.session_state["cal_sel_date"] = sel_d - timedelta(days=1)
-            st.rerun()
-        if n2.button("오늘", key="cal_today_btn", use_container_width=True):
-            st.session_state["cal_sel_date"] = today_d
-            st.rerun()
-        if n3.button("내일 ▶", key="cal_next", use_container_width=True):
-            st.session_state["cal_sel_date"] = sel_d + timedelta(days=1)
-            st.rerun()
-        picked_t = n4.date_input("날짜 이동", value=sel_d, label_visibility="collapsed", key="cal_today_picker")
-        if picked_t != sel_d:
-            st.session_state["cal_sel_date"] = picked_t
-            st.rerun()
         with n5:
             rel = " · 오늘" if sel_d == today_d else ""
             st.markdown(f"#### {sel_d.year}년 {sel_d.month}월 {sel_d.day}일 ({DAY_KO[sel_d.weekday()]}){rel}")
@@ -446,13 +525,19 @@ def render():
                         "anchorDate": now.strftime("%Y-%m-%d"),
                         "anchorTime": now.strftime("%H:%M"),
                     }
+                    _bump_widget_ver()
                     _save_state(state, "제미나이 기준 시각을 현재로 맞췄습니다.")
                     st.rerun()
                 with g2.popover("⚙️ 기준 시각 수정", use_container_width=True):
-                    new_gd = st.date_input("기준 날짜", value=today_d, key="gem_d_in")
-                    new_gt = st.text_input("기준 시각 (HH:MM)", value=state["gemini"].get("anchorTime", "09:00"), key="gem_t_in")
+                    try:
+                        saved_gd = date.fromisoformat(state["gemini"].get("anchorDate", _today_str()))
+                    except Exception:
+                        saved_gd = today_d
+                    new_gd = st.date_input("기준 날짜", value=saved_gd, key=f"gem_d_in_{wver}")
+                    new_gt = st.text_input("기준 시각 (HH:MM)", value=state["gemini"].get("anchorTime", "09:00"), key=f"gem_t_in_{wver}")
                     if st.button("적용", key="gem_apply"):
                         state["gemini"] = {"anchorDate": new_gd.isoformat(), "anchorTime": new_gt.strip()}
+                        _bump_widget_ver()
                         _save_state(state, "제미나이 기준 시각을 변경했습니다.")
                         st.rerun()
 
@@ -467,14 +552,18 @@ def render():
                 ]
 
                 day_items = []
+                cur_last = calendar.monthrange(sel_d.year, sel_d.month)[1]
                 for ev in state["personal"]:
                     t = ev.get("type", "single")
                     if t == "single" and ev.get("date") == sel_str:
                         day_items.append(("personal", ev))
                     elif t == "period" and ev.get("startDate", "") <= sel_str <= ev.get("endDate", ""):
                         day_items.append(("personal", ev))
-                    elif t == "monthly" and int(ev.get("startDay", 1)) <= sel_d.day <= int(ev.get("endDay", 1)):
-                        day_items.append(("personal", ev))
+                    elif t == "monthly":
+                        sd_m = min(int(ev.get("startDay", 1) or 1), cur_last)
+                        ed_m = min(int(ev.get("endDay", sd_m) or sd_m), cur_last)
+                        if sd_m <= sel_d.day <= ed_m:
+                            day_items.append(("personal", ev))
                 for ev in state["finance"]:
                     if ev.get("date") == sel_str:
                         day_items.append(("finance", ev))
@@ -494,7 +583,7 @@ def render():
                             new_val = st.checkbox(
                                 f"[{ev.get('category', '일정')}] {ev.get('title', '')}",
                                 value=checked,
-                                key=f"today_p_{sel_str}_{ev.get('id')}",
+                                key=f"today_p_{sel_str}_{ev.get('id')}_{wver}",
                             )
                             if new_val != checked:
                                 if is_m:
@@ -551,6 +640,7 @@ def render():
             )
             if (total_target > 0 or absent_count > 0) and sh2.button("체크 초기화", key=f"rst_stu_{sel_str}", use_container_width=True):
                 state["studentChecks"][sel_str] = {}
+                _bump_widget_ver()
                 _save_state(state, "학생 체크를 초기화했습니다.")
                 st.rerun()
 
@@ -573,7 +663,7 @@ def render():
                             nv = c_a.checkbox(
                                 f"[{mk_t}] {stu_n} (원일정 {orig_d} 보강)",
                                 value=cur_v,
-                                key=f"chk_mk_{sel_str}_{ab_key}",
+                                key=f"chk_mk_{sel_str}_{ab_key}_{wver}",
                             )
                             if nv != cur_v:
                                 checks[chk_key] = nv
@@ -608,13 +698,13 @@ def render():
                             else:
                                 k = f"{t_str}|{name}"
                                 cur_v = bool(checks.get(k, False))
-                                nv = r1.checkbox(f"{name} (등원·프린트)", value=cur_v, key=f"stu_{sel_str}_{t_str}_{name}_{idx}")
+                                nv = r1.checkbox(f"{name} (등원·프린트)", value=cur_v, key=f"stu_{sel_str}_{t_str}_{name}_{idx}_{wver}")
                                 if nv != cur_v:
                                     checks[k] = nv
                                     changed_stu = True
 
                                 pending_selected = (st.session_state.get("pending_ab_key") == ab_key)
-                                ab_chk = r2.checkbox("결석예정", value=pending_selected, key=f"ab_chk_{ab_key}_{idx}")
+                                ab_chk = r2.checkbox("결석예정", value=pending_selected, key=f"ab_chk_{ab_key}_{idx}_{wver}")
                                 if ab_chk and not pending_selected:
                                     st.session_state["pending_ab_key"] = ab_key
                                     st.session_state["pending_ab_meta"] = {
@@ -639,18 +729,19 @@ def render():
                         with st.container(border=True):
                             st.markdown(f"#### 📝 보강 일정 입력 — **{pending_meta['student']}**")
                             st.caption(f"결석 수업: {pending_meta['origDate']} ({pending_meta['origTime']})")
-                            with st.form("makeup_schedule_form"):
+                            # 학생/날짜/시간별로 고유 키를 써서 직전 학생 값이 남지 않도록 분리
+                            with st.form(f"makeup_form_{pending_key}"):
                                 mk_date = st.date_input(
                                     "보강 날짜 선택",
                                     value=sel_d + timedelta(days=1),
-                                    key="mk_date_input",
+                                    key=f"mk_date_{pending_key}",
                                 )
                                 mk_time = st.text_input(
                                     "보강 시간 (HH:MM)",
                                     value=pending_meta["origTime"],
-                                    key="mk_time_input",
+                                    key=f"mk_time_{pending_key}",
                                 )
-                                mk_note = st.text_input("메모 (선택)", placeholder="예: 시험 대비 보강", key="mk_note_input")
+                                mk_note = st.text_input("메모 (선택)", placeholder="예: 시험 대비 보강", key=f"mk_note_{pending_key}")
                                 fc1, fc2 = st.columns(2)
                                 save_mk = fc1.form_submit_button("✅ 보강 반영", type="primary", use_container_width=True)
                                 cancel_mk = fc2.form_submit_button("취소", use_container_width=True)
@@ -690,30 +781,27 @@ def render():
                                     c_i1.write(
                                         f"🔁 **{ab.get('makeupDate')} {ab.get('makeupTime')}** · **{ab.get('student')}** (원일정 {ab.get('origDate', '')[5:]})"
                                     )
-                                    if c_i2.button("이동", key=f"jump_mk_{ab_key}", use_container_width=True):
-                                        st.session_state["cal_sel_date"] = date.fromisoformat(ab["makeupDate"])
-                                        st.rerun()
+                                    try:
+                                        mk_target_d = date.fromisoformat(ab["makeupDate"])
+                                    except Exception:
+                                        mk_target_d = today_d
+                                    c_i2.button(
+                                        "이동",
+                                        key=f"jump_mk_{ab_key}",
+                                        on_click=_cb_set_today,
+                                        args=(mk_target_d,),
+                                        use_container_width=True,
+                                    )
 
     # ==================== TAB 2: 월간 달력 ====================
     with tab_month:
         vy, vm = st.session_state["cal_view_ym"]
 
-        # 상단 월 이동 바
+        # 상단 월 이동 바 (on_click 콜백으로 위젯 충돌 없이 즉시 이동)
         m1, m2, m3, m4 = st.columns([1.2, 1.2, 1.2, 4.4])
-        if m1.button("◀ 이전달", key="mcal_prev", use_container_width=True):
-            ny, nm = (vy - 1, 12) if vm == 1 else (vy, vm - 1)
-            st.session_state["cal_view_ym"] = (ny, nm)
-            st.session_state["cal_inspect_date"] = date(ny, nm, 1)
-            st.rerun()
-        if m2.button("이번달", key="mcal_cur", use_container_width=True):
-            st.session_state["cal_view_ym"] = (today_d.year, today_d.month)
-            st.session_state["cal_inspect_date"] = today_d
-            st.rerun()
-        if m3.button("다음달 ▶", key="mcal_next", use_container_width=True):
-            ny, nm = (vy + 1, 1) if vm == 12 else (vy, vm + 1)
-            st.session_state["cal_view_ym"] = (ny, nm)
-            st.session_state["cal_inspect_date"] = date(ny, nm, 1)
-            st.rerun()
+        m1.button("◀ 이전달", key="mcal_prev", on_click=_cb_shift_month, args=(-1,), use_container_width=True)
+        m2.button("이번달", key="mcal_cur", on_click=_cb_set_month_today, args=(today_d,), use_container_width=True)
+        m3.button("다음달 ▶", key="mcal_next", on_click=_cb_shift_month, args=(1,), use_container_width=True)
         m4.markdown(f"### {vy}년 {vm}월")
 
         # 필터 체크박스 바
@@ -730,39 +818,41 @@ def render():
         )
         st.markdown(grid_html, unsafe_allow_html=True)
 
-        # 범례
         st.caption("범례: 🟣 내 일정(D-Day) · 🟢 리밸런싱 · 🟡 만기·수수료 · 🔴 야간 변동성 · ⚪ 휴장 · 🔵 보강 · 🚫 결석예정 (우측 상단 시각 = 학원 출근)")
 
         # 하단: 선택한 날짜 상세 보기 & 바로 이동
         with st.container(border=True):
             dc1, dc2, dc3 = st.columns([2.2, 3.8, 2.0])
-            new_insp = dc1.date_input("📌 상세 볼 날짜 선택", value=inspect_d, key="mcal_inspect_picker")
-            if new_insp != inspect_d:
-                st.session_state["cal_inspect_date"] = new_insp
-                st.session_state["cal_view_ym"] = (new_insp.year, new_insp.month)
-                st.rerun()
+            dc1.date_input(
+                "📌 상세 볼 날짜 선택",
+                key="cal_inspect_date",
+                on_change=_cb_on_inspect_date_change,
+            )
 
             if ev_dates:
                 date_opts = [d.isoformat() for d in ev_dates]
-                cur_opt = inspect_d.isoformat() if inspect_d.isoformat() in date_opts else None
-                picked_ev_d = dc2.selectbox(
+                sb_key = f"mcal_quick_day_{vy}_{vm}"
+                desired_sb = inspect_d.isoformat() if inspect_d.isoformat() in date_opts else "선택..."
+                st.session_state[sb_key] = desired_sb
+                dc2.selectbox(
                     f"{vm}월 일정 있는 날짜 빠른 선택 ({len(ev_dates)}일)",
                     options=["선택..."] + date_opts,
-                    index=(date_opts.index(cur_opt) + 1) if cur_opt else 0,
-                    key=f"mcal_quick_day_{vy}_{vm}",
+                    key=sb_key,
+                    on_change=_cb_on_quick_day_change,
+                    args=(sb_key,),
                 )
-                if picked_ev_d != "선택..." and picked_ev_d != inspect_d.isoformat():
-                    st.session_state["cal_inspect_date"] = date.fromisoformat(picked_ev_d)
-                    st.rerun()
             else:
                 dc2.caption(f"{vm}월에 표시할 일정이 있는 날짜가 없습니다.")
 
             with dc3:
                 st.write("")
-                if st.button("⏰ 이 날짜 [오늘] 탭에 띄우기", key="mcal_jump_today", use_container_width=True):
-                    st.session_state["cal_sel_date"] = inspect_d
-                    st.toast(f"'{inspect_d.isoformat()}' 날짜로 맞췄습니다. 상단 [⏰ 오늘] 탭을 확인하세요!")
-                    st.rerun()
+                st.button(
+                    "⏰ 이 날짜 [오늘] 탭에 띄우기",
+                    key="mcal_jump_today",
+                    on_click=_cb_set_today,
+                    args=(inspect_d, f"'{inspect_d.isoformat()}' 날짜로 맞췄습니다. 상단 [⏰ 오늘] 탭을 확인하세요!"),
+                    use_container_width=True,
+                )
 
             insp_dow = PY_TO_JS_DOW[inspect_d.weekday()]
             insp_acad = state.get("academy", {}).get(insp_dow, [])
@@ -806,11 +896,13 @@ def render():
                         if p_type == "single":
                             obj["date"] = p_date.isoformat()
                         elif p_type == "period":
-                            obj["startDate"] = p_date.isoformat()
-                            obj["endDate"] = p_end.isoformat()
+                            s_d, e_d = (p_date, p_end) if p_date <= p_end else (p_end, p_date)
+                            obj["startDate"] = s_d.isoformat()
+                            obj["endDate"] = e_d.isoformat()
                         else:
-                            obj["startDay"] = int(p_sday)
-                            obj["endDay"] = int(p_eday)
+                            sd_i, ed_i = (int(p_sday), int(p_eday)) if p_sday <= p_eday else (int(p_eday), int(p_sday))
+                            obj["startDay"] = sd_i
+                            obj["endDay"] = ed_i
                             obj["completedMonths"] = []
                         state["personal"].append(obj)
                         _save_state(state, "새 D-Day 일정을 추가했습니다.")
@@ -825,14 +917,15 @@ def render():
                 computed.append((sort_v, ev, lbl, is_done))
             computed.sort(key=lambda x: x[0])
 
-            for _, ev, lbl, is_done in computed:
+            for idx_p, (_, ev, lbl, is_done) in enumerate(computed):
                 with st.container(border=True):
                     c1, c2, c3 = st.columns([5.5, 1.5, 1])
                     strike = "~~" if is_done else ""
                     c1.markdown(f"**[{ev.get('category', '')}]** {strike}{ev.get('title', '')}{strike} &nbsp; `{lbl}`")
                     if ev.get("memo"):
                         c1.caption(ev["memo"])
-                    if c2.button("완료 해제" if is_done else "완료 체크", key=f"done_p_{ev['id']}", use_container_width=True):
+                    ev_id = ev.get("id", idx_p)
+                    if c2.button("완료 해제" if is_done else "완료 체크", key=f"done_p_{ev_id}_{idx_p}", use_container_width=True):
                         if ev.get("type") == "monthly":
                             ym = today_d.strftime("%Y-%m")
                             cm = list(ev.get("completedMonths") or [])
@@ -845,8 +938,8 @@ def render():
                             ev["done"] = not is_done
                         _save_state(state, "완료 상태를 변경했습니다.")
                         st.rerun()
-                    if c3.button("삭제", key=f"del_p_{ev['id']}", use_container_width=True):
-                        state["personal"] = [x for x in state["personal"] if x["id"] != ev["id"]]
+                    if c3.button("삭제", key=f"del_p_{ev_id}_{idx_p}", use_container_width=True):
+                        state["personal"] = [x for x in state["personal"] if x is not ev]
                         _save_state(state, "일정을 삭제했습니다.")
                         st.rerun()
 
@@ -885,15 +978,16 @@ def render():
         if not fin_rows:
             st.info("표시할 금융 일정이 없습니다.")
         else:
-            for diff, ev in fin_rows:
+            for idx_f, (diff, ev) in enumerate(fin_rows):
                 with st.container(border=True):
                     c1, c2 = st.columns([6.5, 1])
                     cat_lbl = FIN_CATS.get(ev.get("category", ""), "📈 금융")
                     c1.markdown(f"{cat_lbl} **{ev.get('title', '')}** &nbsp; `{ev.get('date', '')}` (`{_fmt_dday(diff)}`)")
                     if ev.get("memo"):
                         c1.caption(ev["memo"])
-                    if c2.button("삭제", key=f"del_f_{ev['id']}", use_container_width=True):
-                        state["finance"] = [x for x in state["finance"] if x["id"] != ev["id"]]
+                    ev_id = ev.get("id", idx_f)
+                    if c2.button("삭제", key=f"del_f_{ev_id}_{idx_f}", use_container_width=True):
+                        state["finance"] = [x for x in state["finance"] if x is not ev]
                         _save_state(state, "금융 일정을 삭제했습니다.")
                         st.rerun()
 
@@ -901,11 +995,11 @@ def render():
     with tab_cfg:
         st.markdown("#### 🏫 요일별 학원 수업 시간 수정")
         st.caption("예: `16:00-21:30` (여러 타임은 쉼표로 구분: `16:00-18:30, 20:00-22:30`)")
-        with st.form("acad_sched_form"):
+        with st.form(f"acad_sched_form_{wver}"):
             inputs = {}
             for js_k in ["1", "2", "3", "4", "5", "6", "0"]:
                 cur_str = ", ".join(f"{b['start']}-{b['end']}" for b in state.get("academy", {}).get(js_k, []))
-                inputs[js_k] = st.text_input(JS_DOW_LABELS[js_k], value=cur_str, key=f"acad_in_{js_k}")
+                inputs[js_k] = st.text_input(JS_DOW_LABELS[js_k], value=cur_str, key=f"acad_in_{js_k}_{wver}")
             if st.form_submit_button("학원 시간표 저장", type="primary"):
                 new_acad = {}
                 for js_k, raw in inputs.items():
@@ -918,6 +1012,7 @@ def render():
                                 arr.append({"start": s, "end": e})
                     new_acad[js_k] = arr
                 state["academy"] = new_acad
+                _bump_widget_ver()
                 _save_state(state, "요일별 학원 시간표를 저장했습니다.")
                 st.rerun()
 
@@ -925,10 +1020,10 @@ def render():
         st.markdown("#### 👥 요일별 학생 시간표 추가 / 삭제")
         sel_dow = st.selectbox("요일 선택", ["1", "2", "3", "4", "5", "6", "0"], format_func=lambda k: JS_DOW_LABELS[k])
         cur_slots = sorted(state.get("students", {}).get(sel_dow, []), key=lambda x: x.get("time", ""))
-        for s in cur_slots:
+        for idx_s, s in enumerate(cur_slots):
             sc1, sc2 = st.columns([6, 1])
             sc1.write(f"**{s['time']}** — {', '.join(s.get('names', []))}")
-            if sc2.button("삭제", key=f"del_slot_{sel_dow}_{s['time']}"):
+            if sc2.button("삭제", key=f"del_slot_{sel_dow}_{s['time']}_{idx_s}"):
                 state["students"][sel_dow] = [x for x in cur_slots if x["time"] != s["time"]]
                 _save_state(state, "학생 시간대를 삭제했습니다.")
                 st.rerun()
@@ -961,8 +1056,12 @@ def render():
         up_cal = st.file_uploader("📤 기존 캘린더 JSON 파일 불러오기", type=["json"], key="cal_json_up")
         if up_cal is not None:
             if st.button("시트에 덮어쓰기 복원", key="cal_restore_btn"):
-                loaded = json.load(up_cal)
-                if isinstance(loaded, dict):
-                    state.update(loaded)
-                    _save_state(state, "JSON 백업 데이터를 복원하여 시트에 저장했습니다.")
-                    st.rerun()
+                try:
+                    loaded = json.load(up_cal)
+                    if isinstance(loaded, dict):
+                        norm = _normalize_state(loaded)
+                        _bump_widget_ver()
+                        _save_state(norm, "JSON 백업 데이터를 복원하여 시트에 저장했습니다.")
+                        st.rerun()
+                except Exception as e:
+                    st.error(f"JSON 복원 실패: {e}")

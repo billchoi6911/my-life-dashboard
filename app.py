@@ -67,6 +67,7 @@ with col_status:
 
 with col_out:
     if st.button("로그아웃", use_container_width=True):
+        st.session_state.clear()
         st.session_state["authenticated"] = False
         st.rerun()
 
