@@ -1,7 +1,6 @@
-import json
 import streamlit as st
-import streamlit.components.v1 as components
-from cryptography.fernet import Fernet
+import sheet_api
+import calendar_view
 
 st.set_page_config(
     page_title="나의 통합 대시보드",
@@ -10,12 +9,10 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-# 상단 Share 바 여백 및 깔끔한 상단 메뉴 스타일
 st.markdown(
     """
     <style>
-    .block-container { padding-top: 3.0rem; padding-bottom: 0rem; padding-left: 1rem; padding-right: 1rem; }
-    iframe { border-radius: 12px; }
+    .block-container { padding-top: 2.8rem; padding-bottom: 2rem; }
     div[data-testid="stRadio"] > div { gap: 0.75rem; }
     </style>
     """,
@@ -41,63 +38,43 @@ if not st.session_state["authenticated"]:
                 st.error("비밀번호가 일치하지 않습니다.")
     st.stop()
 
-# 2. 암호화된 대시보드 복호화
-@st.cache_data
-def load_dashboards(enc_key: str):
-    with open("dashboards.txt", "rb") as f:
-        encrypted = f.read().strip()
-    decrypted = Fernet(enc_key.encode()).decrypt(encrypted)
-    return json.loads(decrypted.decode("utf-8"))
+# 2. 상단 가로 메뉴 바 (캘린더 · 건강 · 재고 · 자산)
+MENU_ITEMS = [
+    "📅 캘린더",
+    "🏥 건강",
+    "🚬 재고 (서산시가하우스)",
+    "📊 자산 (종합 성과)",
+]
 
-try:
-    dashboards = load_dashboards(st.secrets["ENC_KEY"])
-except Exception as e:
-    st.error(f"대시보드 복호화 실패: Streamlit Secrets의 ENC_KEY를 확인해 주세요. ({e})")
-    st.stop()
-
-# 3. 양방향 연동 설정 읽기 (Secrets에 설정된 경우 자동 주입)
-bridge_url = st.secrets.get("BRIDGE_URL", "").strip()
-bridge_token = st.secrets.get("BRIDGE_TOKEN", "").strip()
-bridge_ready = bool(bridge_url and bridge_token)
-
-# 4. 상단 가로 메뉴 바 (캘린더 · 건강 · 재고 · 자산)
-col_nav, col_status, col_opt, col_out = st.columns([5.2, 1.3, 1.2, 1])
+col_nav, col_status, col_out = st.columns([5.8, 1.5, 1.0])
 
 with col_nav:
     selected = st.radio(
         "대시보드 선택",
-        list(dashboards.keys()),
+        MENU_ITEMS,
         horizontal=True,
         label_visibility="collapsed",
     )
 
 with col_status:
-    if bridge_ready:
+    if sheet_api.is_configured():
         st.caption("🟢 시트 양방향 ON")
     else:
-        st.caption("⚪ 로컬 모드")
-
-with col_opt:
-    with st.popover("⚙️ 높이", use_container_width=True):
-        frame_height = st.slider("화면 높이 (px)", 700, 1600, 950, 50)
+        st.caption("⚪ Secrets 미설정")
 
 with col_out:
     if st.button("로그아웃", use_container_width=True):
         st.session_state["authenticated"] = False
         st.rerun()
 
-# 5. 선택된 HTML에 양방향 브릿지 정보 주입 후 렌더링
-html_content = dashboards[selected]
-if bridge_ready:
-    inject_script = (
-        f"<script>"
-        f"window.__BRIDGE_URL__ = {json.dumps(bridge_url)};"
-        f"window.__BRIDGE_TOKEN__ = {json.dumps(bridge_token)};"
-        f"</script>"
-    )
-    if "<head>" in html_content:
-        html_content = html_content.replace("<head>", "<head>" + inject_script, 1)
-    else:
-        html_content = inject_script + html_content
+st.divider()
 
-components.html(html_content, height=frame_height, scrolling=True)
+# 3. 선택된 뷰 렌더링
+if selected == "📅 캘린더":
+    calendar_view.render()
+elif selected == "🏥 건강":
+    st.info("🚧 **2단계**에서 순수 Python 버전(`health_view.py`)으로 연결됩니다.")
+elif selected == "🚬 재고 (서산시가하우스)":
+    st.info("🚧 **3단계**에서 순수 Python 버전(`cigar_view.py`)으로 연결됩니다.")
+elif selected == "📊 자산 (종합 성과)":
+    st.info("🚧 **4단계**에서 순수 Python 버전(`asset_view.py`)으로 연결됩니다.")
