@@ -1,6 +1,9 @@
 import streamlit as st
 import sheet_api
 import calendar_view
+import health_view
+import cigar_view
+import asset_view
 
 st.set_page_config(
     page_title="나의 통합 대시보드",
@@ -73,8 +76,8 @@ st.divider()
 if selected == "📅 캘린더":
     calendar_view.render()
 elif selected == "🏥 건강":
-    st.info("🚧 **2단계**에서 순수 Python 버전(`health_view.py`)으로 연결됩니다.")
+    health_view.render()
 elif selected == "🚬 재고 (서산시가하우스)":
-    st.info("🚧 **3단계**에서 순수 Python 버전(`cigar_view.py`)으로 연결됩니다.")
+    cigar_view.render()
 elif selected == "📊 자산 (종합 성과)":
-    st.info("🚧 **4단계**에서 순수 Python 버전(`asset_view.py`)으로 연결됩니다.")
+    asset_view.render()

@@ -5,8 +5,7 @@ import streamlit as st
 import sheet_api
 
 KST = timezone(timedelta(hours=9))
-DAY_KO = ["월", "화", "수", "목", "금", "토", "일"]  # Python weekday(): 0=Mon..6=Sun
-# Note: JS getDay() uses 0=Sun..6=Sat. We support JS-style keys ("0".."6") for compatibility with 통합_DB.
+DAY_KO = ["월", "화", "수", "목", "금", "토", "일"]
 PY_TO_JS_DOW = {0: "1", 1: "2", 2: "3", 3: "4", 4: "5", 5: "6", 6: "0"}
 JS_DOW_LABELS = {"1": "월요일", "2": "화요일", "3": "수요일", "4": "목요일", "5": "금요일", "6": "토요일", "0": "일요일"}
 
@@ -34,6 +33,7 @@ def _default_state() -> dict:
         "academy": {str(i): [] for i in range(7)},
         "students": {str(i): [] for i in range(7)},
         "studentChecks": {},
+        "absences": {},  # key: "origDate|origTime|student" -> {origDate, origTime, student, makeupDate, makeupTime, note}
         "gemini": {"anchorDate": _today_str(), "anchorTime": "09:00"},
         "blocks": {},
         "updatedAt": 0,
@@ -52,9 +52,10 @@ def _load_state(force: bool = False) -> dict:
                 for k, v in state.items():
                     if k in remote and remote[k] is not None:
                         state[k] = remote[k]
-                # Ensure string keys for academy/students
                 state["academy"] = {str(k): v for k, v in state.get("academy", {}).items()}
                 state["students"] = {str(k): v for k, v in state.get("students", {}).items()}
+                if not isinstance(state.get("absences"), dict):
+                    state["absences"] = {}
         except Exception as e:
             st.warning(f"구글 시트에서 캘린더 데이터를 불러오지 못했습니다: {e}")
 
@@ -139,7 +140,6 @@ def render():
     if "cal_sel_date" not in st.session_state:
         st.session_state["cal_sel_date"] = today_d
 
-    # 상단 헤더
     h1, h2 = st.columns([6, 1.5])
     with h1:
         st.subheader("📅 나의 D-Day & 학원·금융 캘린더")
@@ -210,10 +210,16 @@ def render():
                         _save_state(state, "제미나이 기준 시각을 변경했습니다.")
                         st.rerun()
 
-        # 우측: 오늘 해당하는 일정
+        # 우측: 이날의 주요 일정 (보강 예정 포함)
         with col_r:
             with st.container(border=True):
                 st.markdown("**📌 이날의 주요 일정**")
+                absences = state.setdefault("absences", {})
+                makeups_today = [
+                    (k, ab) for k, ab in absences.items()
+                    if ab.get("makeupDate") == sel_str
+                ]
+
                 day_items = []
                 for ev in state["personal"]:
                     t = ev.get("type", "single")
@@ -227,9 +233,13 @@ def render():
                     if ev.get("date") == sel_str:
                         day_items.append(("finance", ev))
 
-                if not day_items:
+                if not day_items and not makeups_today:
                     st.caption("등록된 일정이 없습니다.")
                 else:
+                    for _, ab in sorted(makeups_today, key=lambda x: x[1].get("makeupTime", "")):
+                        od = ab.get("origDate", "")[5:]
+                        st.success(f"🔁 **[보강]** {ab.get('makeupTime', '')} **{ab.get('student', '')}** (원일정 {od} {ab.get('origTime', '')})")
+
                     for grp, ev in day_items:
                         if grp == "personal":
                             is_m = ev.get("type") == "monthly"
@@ -256,40 +266,193 @@ def render():
                             cat_lbl = FIN_CATS.get(ev.get("category", ""), "📈 금융")
                             st.write(f"{cat_lbl} **{ev.get('title', '')}**")
 
-        # 하단: 학원 모드 — 학생 등원 & 프린트 체크
+        # 하단: 학원 모드 — 학생 등원 & 프린트 + 결석예정/보강 연동
         with st.container(border=True):
             slots = sorted(state.get("students", {}).get(js_dow, []), key=lambda x: x.get("time", ""))
-            total_stu = sum(len(s.get("names", [])) for s in slots)
+            absences = state.setdefault("absences", {})
             checks = state.setdefault("studentChecks", {}).setdefault(sel_str, {})
-            done_stu = sum(1 for s in slots for n in s.get("names", []) if checks.get(f"{s['time']}|{n}"))
+
+            # 오늘 잡힌 보강 수업 목록
+            makeups_for_day = sorted(
+                [(k, ab) for k, ab in absences.items() if ab.get("makeupDate") == sel_str],
+                key=lambda x: x[1].get("makeupTime", ""),
+            )
+
+            # 정규 수업에서 결석예정 제외하고 등원 대상 계산
+            regular_active = 0
+            regular_done = 0
+            absent_count = 0
+            for s in slots:
+                t_str = s.get("time", "")
+                for n in s.get("names", []):
+                    ab_key = f"{sel_str}|{t_str}|{n}"
+                    if ab_key in absences:
+                        absent_count += 1
+                    else:
+                        regular_active += 1
+                        if checks.get(f"{t_str}|{n}"):
+                            regular_done += 1
+
+            mk_total = len(makeups_for_day)
+            mk_done = sum(1 for k, _ in makeups_for_day if checks.get(f"mk|{k}"))
+
+            total_target = regular_active + mk_total
+            total_done = regular_done + mk_done
 
             sh1, sh2 = st.columns([5, 1.5])
-            sh1.markdown(f"**🏫 학원 모드 — 학생 등원 & 프린트 현황 ({DAY_KO[sel_d.weekday()]}요일 · {done_stu}/{total_stu}명 완료)**")
-            if total_stu > 0 and sh2.button("체크 초기화", key=f"rst_stu_{sel_str}", use_container_width=True):
+            status_extra = f" · 결석예정 {absent_count}명" if absent_count else ""
+            mk_extra = f" · 보강 {mk_done}/{mk_total}명" if mk_total else ""
+            sh1.markdown(
+                f"**🏫 학원 모드 — 학생 등원 & 프린트 현황 ({DAY_KO[sel_d.weekday()]}요일 · {total_done}/{total_target}명 완료{mk_extra}{status_extra})**"
+            )
+            if (total_target > 0 or absent_count > 0) and sh2.button("체크 초기화", key=f"rst_stu_{sel_str}", use_container_width=True):
                 state["studentChecks"][sel_str] = {}
                 _save_state(state, "학생 체크를 초기화했습니다.")
                 st.rerun()
 
-            if not slots:
+            if not slots and not makeups_for_day:
                 st.caption("등록된 학생 시간표가 없습니다. [⚙️ 시간표·데이터 관리] 탭에서 추가할 수 있습니다.")
             else:
-                changed_stu = False
-                for s in slots:
-                    t_str = s.get("time", "")
-                    names = s.get("names", [])
-                    cols = st.columns([1.2] + [1.2] * max(1, min(len(names), 6)))
-                    cols[0].markdown(f"**{t_str}**")
-                    for idx, name in enumerate(names):
-                        c_idx = (idx % 6) + 1
-                        k = f"{t_str}|{name}"
-                        cur_v = bool(checks.get(k, False))
-                        nv = cols[c_idx].checkbox(name, value=cur_v, key=f"stu_{sel_str}_{t_str}_{name}_{idx}")
-                        if nv != cur_v:
-                            checks[k] = nv
-                            changed_stu = True
-                if changed_stu:
-                    _save_state(state, "출석/프린트 체크가 저장되었습니다.")
-                    st.rerun()
+                left_stu, right_mk = st.columns([1.45, 1])
+
+                with left_stu:
+                    changed_stu = False
+                    # 1) 보강 수업 먼저 표시 (있는 경우)
+                    if makeups_for_day:
+                        st.markdown("**🔁 오늘 보강 예정 학생**")
+                        for ab_key, ab in makeups_for_day:
+                            mk_t = ab.get("makeupTime", "")
+                            stu_n = ab.get("student", "")
+                            orig_d = ab.get("origDate", "")[5:]
+                            chk_key = f"mk|{ab_key}"
+                            cur_v = bool(checks.get(chk_key, False))
+                            c_a, c_b = st.columns([4, 1.2])
+                            nv = c_a.checkbox(
+                                f"[{mk_t}] {stu_n} (원일정 {orig_d} 보강)",
+                                value=cur_v,
+                                key=f"chk_mk_{sel_str}_{ab_key}",
+                            )
+                            if nv != cur_v:
+                                checks[chk_key] = nv
+                                changed_stu = True
+                            if c_b.button("보강취소", key=f"del_mk_{sel_str}_{ab_key}", use_container_width=True):
+                                del absences[ab_key]
+                                checks.pop(chk_key, None)
+                                _save_state(state, f"{stu_n} 보강 일정을 취소했습니다.")
+                                st.rerun()
+                        st.divider()
+
+                    # 2) 정규 시간대별 학생 목록 (등원/프린트 + 결석예정 체크)
+                    for s in slots:
+                        t_str = s.get("time", "")
+                        names = s.get("names", [])
+                        st.markdown(f"**🕒 {t_str}**")
+                        for idx, name in enumerate(names):
+                            ab_key = f"{sel_str}|{t_str}|{name}"
+                            is_absent = ab_key in absences
+                            r1, r2 = st.columns([3.2, 1.8])
+
+                            if is_absent:
+                                ab_info = absences[ab_key]
+                                mk_d_short = ab_info.get("makeupDate", "")[5:]
+                                mk_t_str = ab_info.get("makeupTime", "")
+                                r1.markdown(f"🚫 ~~{name}~~ &nbsp; `결석예정 → {mk_d_short} {mk_t_str} 보강`")
+                                if r2.button("결석해제", key=f"unab_{ab_key}_{idx}", use_container_width=True):
+                                    del absences[ab_key]
+                                    if st.session_state.get("pending_ab_key") == ab_key:
+                                        st.session_state.pop("pending_ab_key", None)
+                                    _save_state(state, f"{name} 결석예정을 해제했습니다.")
+                                    st.rerun()
+                            else:
+                                k = f"{t_str}|{name}"
+                                cur_v = bool(checks.get(k, False))
+                                nv = r1.checkbox(f"{name} (등원·프린트)", value=cur_v, key=f"stu_{sel_str}_{t_str}_{name}_{idx}")
+                                if nv != cur_v:
+                                    checks[k] = nv
+                                    changed_stu = True
+
+                                pending_selected = (st.session_state.get("pending_ab_key") == ab_key)
+                                ab_chk = r2.checkbox("결석예정", value=pending_selected, key=f"ab_chk_{ab_key}_{idx}")
+                                if ab_chk and not pending_selected:
+                                    st.session_state["pending_ab_key"] = ab_key
+                                    st.session_state["pending_ab_meta"] = {
+                                        "origDate": sel_str,
+                                        "origTime": t_str,
+                                        "student": name,
+                                    }
+                                    st.rerun()
+                                elif not ab_chk and pending_selected:
+                                    st.session_state.pop("pending_ab_key", None)
+                                    st.session_state.pop("pending_ab_meta", None)
+                                    st.rerun()
+
+                    if changed_stu:
+                        _save_state(state, "출석/프린트 체크가 저장되었습니다.")
+                        st.rerun()
+
+                # 우측: 결석예정 체크 시 보강 날짜/시간 입력 패널 + 다가오는 보강 목록
+                with right_mk:
+                    pending_key = st.session_state.get("pending_ab_key")
+                    pending_meta = st.session_state.get("pending_ab_meta") or {}
+                    if pending_key and pending_meta.get("origDate") == sel_str:
+                        with st.container(border=True):
+                            st.markdown(f"#### 📝 보강 일정 입력 — **{pending_meta['student']}**")
+                            st.caption(f"결석 수업: {pending_meta['origDate']} ({pending_meta['origTime']})")
+                            with st.form("makeup_schedule_form"):
+                                mk_date = st.date_input(
+                                    "보강 날짜 선택",
+                                    value=sel_d + timedelta(days=1),
+                                    key="mk_date_input",
+                                )
+                                mk_time = st.text_input(
+                                    "보강 시간 (HH:MM)",
+                                    value=pending_meta["origTime"],
+                                    key="mk_time_input",
+                                )
+                                mk_note = st.text_input("메모 (선택)", placeholder="예: 시험 대비 보강", key="mk_note_input")
+                                fc1, fc2 = st.columns(2)
+                                save_mk = fc1.form_submit_button("✅ 보강 반영", type="primary", use_container_width=True)
+                                cancel_mk = fc2.form_submit_button("취소", use_container_width=True)
+                                if save_mk:
+                                    absences[pending_key] = {
+                                        "origDate": pending_meta["origDate"],
+                                        "origTime": pending_meta["origTime"],
+                                        "student": pending_meta["student"],
+                                        "makeupDate": mk_date.isoformat(),
+                                        "makeupTime": mk_time.strip() or pending_meta["origTime"],
+                                        "note": mk_note.strip(),
+                                    }
+                                    # 원일정 등원 체크가 되어 있었다면 해제
+                                    checks.pop(f"{pending_meta['origTime']}|{pending_meta['student']}", None)
+                                    st.session_state.pop("pending_ab_key", None)
+                                    st.session_state.pop("pending_ab_meta", None)
+                                    _save_state(
+                                        state,
+                                        f"{pending_meta['student']} 결석예정 및 {mk_date.isoformat()} 보강이 반영되었습니다.",
+                                    )
+                                    st.rerun()
+                                if cancel_mk:
+                                    st.session_state.pop("pending_ab_key", None)
+                                    st.session_state.pop("pending_ab_meta", None)
+                                    st.rerun()
+                    else:
+                        with st.container(border=True):
+                            st.markdown("**📌 예정된 보강 일정 전체**")
+                            upcoming_abs = sorted(
+                                [(k, ab) for k, ab in absences.items() if ab.get("makeupDate", "") >= today_d.isoformat()],
+                                key=lambda x: (x[1].get("makeupDate", ""), x[1].get("makeupTime", "")),
+                            )
+                            if not upcoming_abs:
+                                st.caption("왼쪽 학생 옆의 [결석예정]을 체크하면 이곳에서 보강 날짜와 시간을 바로 지정할 수 있습니다.")
+                            else:
+                                for ab_key, ab in upcoming_abs:
+                                    c_i1, c_i2 = st.columns([4, 1.2])
+                                    c_i1.write(
+                                        f"🔁 **{ab.get('makeupDate')} {ab.get('makeupTime')}** · **{ab.get('student')}** (원일정 {ab.get('origDate', '')[5:]})"
+                                    )
+                                    if c_i2.button("이동", key=f"jump_mk_{ab_key}", use_container_width=True):
+                                        st.session_state["cal_sel_date"] = date.fromisoformat(ab["makeupDate"])
+                                        st.rerun()
 
     # ==================== TAB 2: D-Day ====================
     with tab_dday:
@@ -471,3 +634,11 @@ def render():
             file_name=f"calendar_backup_{_today_str()}.json",
             mime="application/json",
         )
+        up_cal = st.file_uploader("📤 기존 캘린더 JSON 파일 불러오기", type=["json"], key="cal_json_up")
+        if up_cal is not None:
+            if st.button("시트에 덮어쓰기 복원", key="cal_restore_btn"):
+                loaded = json.load(up_cal)
+                if isinstance(loaded, dict):
+                    state.update(loaded)
+                    _save_state(state, "JSON 백업 데이터를 복원하여 시트에 저장했습니다.")
+                    st.rerun()
