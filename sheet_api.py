@@ -104,3 +104,28 @@ def sync_books(books: list, sales: list | None = None) -> dict:
     if sales is not None:
         payload["sales"] = sales
     return bridge_post(payload)
+
+
+def get_tuition(year: int) -> dict:
+    return bridge_get("get_tuition", {"year": int(year)})
+
+
+def update_tuition(
+    year: int,
+    row_num: int,
+    month: int,
+    status: str,
+    note: str = "",
+    expected_name: str = "",
+) -> dict:
+    payload = {
+        "action": "update_tuition",
+        "year": int(year),
+        "rowNum": int(row_num),
+        "month": int(month),
+        "status": str(status or "").strip().upper(),
+        "note": str(note or "").strip(),
+    }
+    if expected_name:
+        payload["expectedName"] = str(expected_name).strip()
+    return bridge_post(payload)

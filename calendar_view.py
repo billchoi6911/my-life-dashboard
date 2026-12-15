@@ -112,6 +112,183 @@ def _save_state(state: dict, msg: str = "구글 시트에 저장되었습니다.
         st.toast("로컬 세션에 저장되었습니다. (Secrets 미설정)")
 
 
+# ==================== 학원비 납부내역(YYYY) 시트 연동 ====================
+def _load_tuition(year: int, force: bool = False) -> dict:
+    cache = st.session_state.setdefault("cal_tuition_cache", {})
+    if year in cache and not force:
+        return cache[year]
+
+    bundle = {
+        "year": year,
+        "sheetName": f"납부내역({year})",
+        "exists": False,
+        "items": [],
+        "error": "",
+        "needsAppsScriptUpdate": False,
+    }
+    if sheet_api.is_configured():
+        try:
+            res = sheet_api.get_tuition(year)
+            bundle["exists"] = bool(res.get("exists", False))
+            bundle["sheetName"] = res.get("sheetName", f"납부내역({year})")
+            bundle["items"] = res.get("items", []) or []
+        except Exception as e:
+            err_s = str(e)
+            bundle["error"] = err_s
+            if "Unknown action" in err_s:
+                bundle["needsAppsScriptUpdate"] = True
+
+    cache[year] = bundle
+    return bundle
+
+
+def _push_tuition_update(year: int, item: dict, month: int, status: str, note: str = "") -> bool:
+    """구글 시트 '납부내역(YYYY)'의 해당 학생·월 셀에 Y / X / 공란을 직접 입력"""
+    if not sheet_api.is_configured():
+        st.warning("Secrets 미설정 상태라 시트에 반영되지 않았습니다.")
+        return False
+
+    norm_st = str(status or "").strip().upper()
+    clean_note = str(note or "").strip()
+    try:
+        sheet_api.update_tuition(
+            year=year,
+            row_num=int(item["rowNum"]),
+            month=int(month),
+            status=norm_st,
+            note=clean_note,
+            expected_name=str(item.get("rawName", "")),
+        )
+        item.setdefault("statuses", {})[str(month)] = norm_st
+        notes_map = item.setdefault("notes", {})
+        if norm_st == "X" and clean_note:
+            notes_map[str(month)] = clean_note
+        else:
+            notes_map.pop(str(month), None)
+
+        if norm_st == "Y":
+            st.toast(f"☁️ '{item['name']}' {month}월 → Y (납입완료) 시트 반영 완료")
+        elif norm_st == "X":
+            suffix = f" ({clean_note})" if clean_note else ""
+            st.toast(f"☁️ '{item['name']}' {month}월 → X (미납입/제외){suffix} 시트 반영 완료")
+        else:
+            st.toast(f"☁️ '{item['name']}' {month}월 납부 상태를 초기화했습니다.")
+        return True
+    except Exception as e:
+        st.error(f"납부내역 시트 반영 실패: {e}")
+        return False
+
+
+def _effective_due_date(year: int, month: int, due_day: int) -> date:
+    last_d = calendar.monthrange(year, month)[1]
+    return date(year, month, min(max(1, int(due_day)), last_d))
+
+
+def _tuition_cell_state(item: dict, year: int, month: int, ref_today: date) -> dict:
+    """특정 학생·연월의 납부 상태 판정: paid(Y) | excluded(X) | overdue(미납) | due_today | upcoming | no_date"""
+    st_val = str((item.get("statuses") or {}).get(str(month), "") or "").strip().upper()
+    note = str((item.get("notes") or {}).get(str(month), "") or "").strip()
+    due_day = item.get("dueDay")
+
+    due_dt = _effective_due_date(year, month, due_day) if due_day else None
+    diff_days = (due_dt - ref_today).days if due_dt else None
+
+    if st_val == "Y":
+        code = "paid"
+    elif st_val == "X":
+        code = "excluded"
+    elif due_dt is None:
+        code = "no_date"
+    elif ref_today > due_dt:
+        code = "overdue"
+    elif ref_today == due_dt:
+        code = "due_today"
+    else:
+        code = "upcoming"
+
+    return {
+        "code": code,
+        "status": st_val,
+        "note": note,
+        "dueDate": due_dt,
+        "diffDays": diff_days,  # >0 예정 D-n, 0 당일, <0 경과 D+n
+    }
+
+
+def _collect_overdue_tuition(bundle: dict, ref_today: date) -> list[dict]:
+    """현재월 미납 전체 + 기존 재원생(이전 Y 이력 존재)의 직전·과거월 누락 미납 수집"""
+    if not bundle or not bundle.get("exists"):
+        return []
+    year = int(bundle["year"])
+    max_month = ref_today.month if year == ref_today.year else (12 if year < ref_today.year else 0)
+    if max_month <= 0:
+        return []
+
+    overdue = []
+    for item in bundle.get("items", []):
+        if not item.get("dueDay"):
+            continue
+        statuses = item.get("statuses") or {}
+        first_y_month = None
+        for m_i in range(1, 13):
+            if str(statuses.get(str(m_i), "") or "").strip().upper() == "Y":
+                first_y_month = m_i
+                break
+
+        for m in range(1, max_month + 1):
+            # 중도 등록 학생의 등록 전 공란 오탐 방지: 현재월은 항상 검사, 과거월은 최초 Y 이후부터 검사
+            is_cur_month = (year == ref_today.year and m == ref_today.month)
+            if not is_cur_month and (first_y_month is None or m < first_y_month):
+                continue
+            info = _tuition_cell_state(item, year, m, ref_today)
+            if info["code"] == "overdue":
+                overdue.append({
+                    "year": year,
+                    "month": m,
+                    "item": item,
+                    "info": info,
+                    "daysOverdue": abs(info["diffDays"]),
+                })
+    overdue.sort(key=lambda x: (-x["month"], -x["daysOverdue"], x["item"].get("name", "")))
+    return overdue
+
+
+def _render_tuition_action_buttons(year: int, item: dict, month: int, cur_status: str, cur_note: str, key_prefix: str, show_reset: bool = True):
+    """✅ 납입완료(Y) / ⛔ 미납입(X + 사유) / ↩️ 초기화 버튼 묶음"""
+    cols = st.columns([1.2, 1.2, 0.8]) if (show_reset and cur_status in ("Y", "X")) else st.columns([1.2, 1.2])
+
+    with cols[0]:
+        if st.button(
+            "✅ 납입(Y)",
+            key=f"{key_prefix}_y_{year}_{month}_{item['rowNum']}",
+            disabled=(cur_status == "Y"),
+            type="primary" if cur_status != "Y" else "secondary",
+            use_container_width=True,
+        ):
+            if _push_tuition_update(year, item, month, "Y", ""):
+                st.rerun()
+
+    with cols[1]:
+        with st.popover("⛔ 미납입(X)", use_container_width=True):
+            st.caption(f"**{item['name']}** · {month}월 납입 제외(X) 입력")
+            with st.form(f"{key_prefix}_xform_{year}_{month}_{item['rowNum']}"):
+                reason = st.text_input(
+                    "미납입 사유 (선택 · 시트 셀 메모 저장)",
+                    value=cur_note if cur_status == "X" else "",
+                    placeholder="예: 휴원, 퇴원, 다음달 이월, 선납 등",
+                    key=f"{key_prefix}_xnote_{year}_{month}_{item['rowNum']}",
+                )
+                if st.form_submit_button("⛔ X 시트 자동 입력", type="primary", use_container_width=True):
+                    if _push_tuition_update(year, item, month, "X", reason):
+                        st.rerun()
+
+    if show_reset and cur_status in ("Y", "X"):
+        with cols[2]:
+            if st.button("↩️", key=f"{key_prefix}_clr_{year}_{month}_{item['rowNum']}", help="시트 셀 공란으로 되돌리기", use_container_width=True):
+                if _push_tuition_update(year, item, month, "", ""):
+                    st.rerun()
+
+
 def _fmt_dday(days: int) -> str:
     if days == 0:
         return "D-Day"
@@ -186,11 +363,69 @@ def _get_events_on_date(
     inc_mk: bool = True,
     hide_vol: bool = False,
     last3_only: bool = True,
+    tuition_bundle: dict | None = None,
+    inc_tuition: bool = False,
+    ref_today: date | None = None,
+    include_excluded_tuition: bool = False,
 ) -> list[dict]:
-    """특정 날짜 d에 표시될 일정(개인·금융·보강·결석)을 달력 셀/상세보기용으로 수집"""
+    """특정 날짜 d에 표시될 일정(개인·금융·보강·결석·원비납부)을 수집"""
     ds = d.isoformat()
     ym = d.strftime("%Y-%m")
+    today_ref = ref_today or _now_kst().date()
     out = []
+
+    if inc_tuition and tuition_bundle and tuition_bundle.get("exists") and int(tuition_bundle.get("year", 0)) == d.year:
+        for item in tuition_bundle.get("items", []):
+            dd = item.get("dueDay")
+            if not dd:
+                continue
+            eff_d = _effective_due_date(d.year, d.month, dd)
+            if eff_d != d:
+                continue
+            info = _tuition_cell_state(item, d.year, d.month, today_ref)
+            code = info["code"]
+            if code == "excluded" and not include_excluded_tuition:
+                continue
+            amt_txt = f" {int(item.get('amount', 0)):,}원" if item.get("amount") else ""
+            grade_txt = f"[{item.get('grade')}] " if item.get("grade") else ""
+            if code == "overdue":
+                out.append({
+                    "kind": "tuition_overdue",
+                    "label": f"🚨 미납 {item['name']}",
+                    "detail": f"{grade_txt}원비{amt_txt} · {d.month}월 {dd}일 ({abs(info['diffDays'])}일 경과)",
+                    "done": False,
+                    "tuitionItem": item,
+                    "tuitionInfo": info,
+                })
+            elif code == "paid":
+                out.append({
+                    "kind": "tuition_paid",
+                    "label": f"✅ 원비 {item['name']}",
+                    "detail": f"{grade_txt}원비{amt_txt} · 납입완료(Y)",
+                    "done": True,
+                    "tuitionItem": item,
+                    "tuitionInfo": info,
+                })
+            elif code == "excluded":
+                note_s = f" ({info['note']})" if info["note"] else ""
+                out.append({
+                    "kind": "tuition_excluded",
+                    "label": f"⛔ 제외 {item['name']}",
+                    "detail": f"{grade_txt}원비 납입제외(X){note_s}",
+                    "done": True,
+                    "tuitionItem": item,
+                    "tuitionInfo": info,
+                })
+            else:
+                tag_lbl = "💰 오늘원비" if code == "due_today" else "💰 원비"
+                out.append({
+                    "kind": "tuition_due",
+                    "label": f"{tag_lbl} {item['name']}",
+                    "detail": f"{grade_txt}원비{amt_txt} · 매월 {dd}일 납부 예정",
+                    "done": False,
+                    "tuitionItem": item,
+                    "tuitionInfo": info,
+                })
 
     if inc_mk:
         absences = state.get("absences") or {}
@@ -295,6 +530,8 @@ def _render_month_grid_html(
     inc_mk: bool,
     hide_vol: bool,
     last3_only: bool,
+    tuition_bundle: dict | None = None,
+    inc_tuition: bool = True,
 ) -> tuple[str, list[date]]:
     """일~토 7열 월간 달력 HTML 생성 및 해당 월 일정이 있는 날짜 목록 반환"""
     first_day = date(year, month, 1)
@@ -312,7 +549,7 @@ def _render_month_grid_html(
     .mcal-dow.sun { color: #dc2626; }
     .mcal-dow.sat { color: #0284c7; }
     .mcal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
-    .mcal-cell { min-height: 102px; padding: 6px; border-right: 1px solid #f1f5f9; border-bottom: 1px solid #f1f5f9; background: #ffffff; display: flex; flex-direction: column; gap: 3px; }
+    .mcal-cell { min-height: 106px; padding: 6px; border-right: 1px solid #f1f5f9; border-bottom: 1px solid #f1f5f9; background: #ffffff; display: flex; flex-direction: column; gap: 3px; }
     .mcal-cell:nth-child(7n) { border-right: none; }
     .mcal-cell.other { background: #f8fafc; opacity: 0.52; }
     .mcal-cell.today { background: #eff6ff; }
@@ -332,6 +569,10 @@ def _render_month_grid_html(
     .tag-fin_holiday { background: #f1f5f9; color: #334155; border-left: 3px solid #64748b; }
     .tag-makeup { background: #e0f2fe; color: #0369a1; border-left: 3px solid #0284c7; }
     .tag-absence { background: #fef2f2; color: #b91c1c; border-left: 3px solid #ef4444; }
+    .tag-tuition_overdue { background: #fee2e2; color: #991b1b; border-left: 3px solid #dc2626; font-weight: 700; }
+    .tag-tuition_due { background: #fef3c7; color: #92400e; border-left: 3px solid #d97706; }
+    .tag-tuition_paid { background: #dcfce7; color: #166534; border-left: 3px solid #16a34a; }
+    .tag-tuition_excluded { background: #f1f5f9; color: #64748b; border-left: 3px solid #94a3b8; }
     .mcal-more { font-size: 10px; font-weight: 700; color: #64748b; padding-left: 2px; }
     </style>
     """
@@ -368,7 +609,13 @@ def _render_month_grid_html(
         elif col_idx == 6:
             num_cls.append("sat")
 
-        evs = _get_events_on_date(state, d, inc_p, inc_f, inc_mk, hide_vol, last3_only)
+        evs = _get_events_on_date(
+            state, d, inc_p, inc_f, inc_mk, hide_vol, last3_only,
+            tuition_bundle=tuition_bundle,
+            inc_tuition=inc_tuition,
+            ref_today=today_d,
+            include_excluded_tuition=False,
+        )
         if not is_other and evs:
             event_dates_in_month.append(d)
 
@@ -377,13 +624,13 @@ def _render_month_grid_html(
         acad_hint = f"{acad_b[0]['start']}~" if acad_b else ""
 
         tags_html = []
-        for item in evs[:3]:
+        for item in evs[:4]:
             kind = item["kind"]
             done_cls = " done" if item.get("done") else ""
             safe_lbl = html.escape(item["label"])
             tags_html.append(f'<div class="mcal-tag tag-{kind}{done_cls}" title="{safe_lbl}">{safe_lbl}</div>')
-        if len(evs) > 3:
-            tags_html.append(f'<div class="mcal-more">+{len(evs) - 3}개 더보기</div>')
+        if len(evs) > 4:
+            tags_html.append(f'<div class="mcal-more">+{len(evs) - 4}개 더보기</div>')
 
         cells_html.append(
             f'<div class="{" ".join(cell_cls)}">'
@@ -468,17 +715,32 @@ def render():
 
     wver = st.session_state["cal_widget_ver"]
 
+    # 현재 연도 학원비 납부내역 로드
+    cur_tuition = _load_tuition(today_d.year)
+    overdue_list = _collect_overdue_tuition(cur_tuition, today_d)
+
     h1, h2 = st.columns([6, 1.5])
     with h1:
         st.subheader("📅 나의 D-Day & 학원·금융 캘린더")
     with h2:
         if st.button("🔄 시트 새로고침", key="cal_refresh", use_container_width=True):
             _load_state(force=True)
+            st.session_state["cal_tuition_cache"] = {}
+            _load_tuition(today_d.year, force=True)
             st.rerun()
 
-    tab_today, tab_month, tab_dday, tab_fin, tab_cfg = st.tabs([
+    if cur_tuition.get("needsAppsScriptUpdate"):
+        st.warning(
+            "⚙️ **학원비 납부내역 자동 연동을 위해 Apps Script 업데이트가 필요합니다.** "
+            "최신 `apps_script_code.txt`를 구글 Apps Script에 붙여넣고 **[배포 → 배포 관리 → 새 버전으로 배포]**를 완료한 뒤 **[🔄 시트 새로고침]**을 눌러 주세요."
+        )
+
+    tuition_tab_lbl = f"💰 원비 납부 (미납 {len(overdue_list)}건)" if overdue_list else "💰 원비 납부"
+
+    tab_today, tab_month, tab_tuition, tab_dday, tab_fin, tab_cfg = st.tabs([
         "⏰ 오늘",
         "📆 월간 달력",
+        tuition_tab_lbl,
         f"⏳ D-Day ({len(state['personal'])})",
         f"📈 금융 ({len(state['finance'])})",
         "⚙️ 시간표·데이터 관리",
@@ -499,6 +761,30 @@ def render():
         with n5:
             rel = " · 오늘" if sel_d == today_d else ""
             st.markdown(f"#### {sel_d.year}년 {sel_d.month}월 {sel_d.day}일 ({DAY_KO[sel_d.weekday()]}){rel}")
+
+        # 🚨 학원비 미납 즉시 알림 & 원클릭 Y/X 처리 카드
+        if overdue_list:
+            with st.container(border=True):
+                total_ov_amt = sum(int(x["item"].get("amount", 0) or 0) for x in overdue_list)
+                amt_summary = f" · 총 {total_ov_amt:,}원" if total_ov_amt > 0 else ""
+                st.error(f"🚨 **학원비 미납 알림 ({len(overdue_list)}건{amt_summary})** — 납부일이 지났으나 시트(`{cur_tuition['sheetName']}`)에 `Y`가 입력되지 않았습니다.")
+                for ov in overdue_list:
+                    it = ov["item"]
+                    m_num = ov["month"]
+                    ov_days = ov["daysOverdue"]
+                    info = ov["info"]
+                    oc1, oc2 = st.columns([3.8, 2.2])
+                    g_lbl = f"[{it['grade']}] " if it.get("grade") else ""
+                    a_lbl = f" · {int(it['amount']):,}원" if it.get("amount") else ""
+                    oc1.markdown(
+                        f"• **{g_lbl}{it['name']}** ({m_num}월 · 매월 {it['dueDay']}일{a_lbl}) &nbsp; "
+                        f"`🚨 미납 {ov_days}일 경과`"
+                    )
+                    with oc2:
+                        _render_tuition_action_buttons(
+                            ov["year"], it, m_num, info["status"], info["note"],
+                            key_prefix="ov_today", show_reset=False,
+                        )
 
         col_l, col_r = st.columns(2)
 
@@ -541,7 +827,7 @@ def render():
                         _save_state(state, "제미나이 기준 시각을 변경했습니다.")
                         st.rerun()
 
-        # 우측: 이날의 주요 일정 (보강 예정 포함)
+        # 우측: 이날의 주요 일정 (보강 예정 + 이날 원비 납부일 포함)
         with col_r:
             with st.container(border=True):
                 st.markdown("**📌 이날의 주요 일정**")
@@ -550,6 +836,14 @@ def render():
                     (k, ab) for k, ab in absences.items()
                     if ab.get("makeupDate") == sel_str
                 ]
+
+                sel_tuition = _load_tuition(sel_d.year)
+                due_on_sel = []
+                if sel_tuition.get("exists"):
+                    for it in sel_tuition.get("items", []):
+                        dd = it.get("dueDay")
+                        if dd and _effective_due_date(sel_d.year, sel_d.month, dd) == sel_d:
+                            due_on_sel.append((it, _tuition_cell_state(it, sel_d.year, sel_d.month, today_d)))
 
                 day_items = []
                 cur_last = calendar.monthrange(sel_d.year, sel_d.month)[1]
@@ -568,12 +862,29 @@ def render():
                     if ev.get("date") == sel_str:
                         day_items.append(("finance", ev))
 
-                if not day_items and not makeups_today:
+                if not day_items and not makeups_today and not due_on_sel:
                     st.caption("등록된 일정이 없습니다.")
                 else:
                     for _, ab in sorted(makeups_today, key=lambda x: x[1].get("makeupTime", "")):
                         od = ab.get("origDate", "")[5:]
                         st.success(f"🔁 **[보강]** {ab.get('makeupTime', '')} **{ab.get('student', '')}** (원일정 {od} {ab.get('origTime', '')})")
+
+                    if due_on_sel:
+                        for it, info in due_on_sel:
+                            amt_s = f" ({int(it['amount']):,}원)" if it.get("amount") else ""
+                            code = info["code"]
+                            if code == "paid":
+                                st.write(f"💰 ~~**{it['name']}**{amt_s}~~ `✅ 납입완료(Y)`")
+                            elif code == "excluded":
+                                ns = f" · {info['note']}" if info["note"] else ""
+                                st.write(f"💰 ~~**{it['name']}**~~ `⛔ 제외(X){ns}`")
+                            else:
+                                badge_t = "🚨 미납" if code == "overdue" else ("💰 오늘 납부일" if code == "due_today" else "⏳ 납부 예정")
+                                st.markdown(f"💰 **[원비]** **{it['name']}**{amt_s} &nbsp; `{badge_t}`")
+                                _render_tuition_action_buttons(
+                                    sel_d.year, it, sel_d.month, info["status"], info["note"],
+                                    key_prefix=f"day_tui_{sel_str}", show_reset=False,
+                                )
 
                     for grp, ev in day_items:
                         if grp == "personal":
@@ -729,7 +1040,6 @@ def render():
                         with st.container(border=True):
                             st.markdown(f"#### 📝 보강 일정 입력 — **{pending_meta['student']}**")
                             st.caption(f"결석 수업: {pending_meta['origDate']} ({pending_meta['origTime']})")
-                            # 학생/날짜/시간별로 고유 키를 써서 직전 학생 값이 남지 않도록 분리
                             with st.form(f"makeup_form_{pending_key}"):
                                 mk_date = st.date_input(
                                     "보강 날짜 선택",
@@ -796,31 +1106,33 @@ def render():
     # ==================== TAB 2: 월간 달력 ====================
     with tab_month:
         vy, vm = st.session_state["cal_view_ym"]
+        month_tuition = _load_tuition(vy)
 
-        # 상단 월 이동 바 (on_click 콜백으로 위젯 충돌 없이 즉시 이동)
         m1, m2, m3, m4 = st.columns([1.2, 1.2, 1.2, 4.4])
         m1.button("◀ 이전달", key="mcal_prev", on_click=_cb_shift_month, args=(-1,), use_container_width=True)
         m2.button("이번달", key="mcal_cur", on_click=_cb_set_month_today, args=(today_d,), use_container_width=True)
         m3.button("다음달 ▶", key="mcal_next", on_click=_cb_shift_month, args=(1,), use_container_width=True)
         m4.markdown(f"### {vy}년 {vm}월")
 
-        # 필터 체크박스 바
-        fc1, fc2, fc3, fc4, fc5 = st.columns(5)
+        fc1, fc2, fc3, fc4, fc5, fc6 = st.columns(6)
         inc_p = fc1.checkbox("내 일정 (D-Day)", value=True, key="mcal_inc_p")
         inc_f = fc2.checkbox("금융 일정", value=True, key="mcal_inc_f")
         inc_mk = fc3.checkbox("보강·결석", value=True, key="mcal_inc_mk")
-        hide_vol = fc4.checkbox("야간 변동성 숨김", value=False, key="mcal_hide_vol")
-        last3_only = fc5.checkbox("장기일정 마감3일만", value=True, key="mcal_last3")
+        inc_tui = fc4.checkbox("💰 원비 납부", value=True, key="mcal_inc_tui")
+        hide_vol = fc5.checkbox("야간 변동성 숨김", value=False, key="mcal_hide_vol")
+        last3_only = fc6.checkbox("장기 마감3일만", value=True, key="mcal_last3")
 
         inspect_d: date = st.session_state["cal_inspect_date"]
         grid_html, ev_dates = _render_month_grid_html(
-            state, vy, vm, today_d, inspect_d, inc_p, inc_f, inc_mk, hide_vol, last3_only
+            state, vy, vm, today_d, inspect_d, inc_p, inc_f, inc_mk, hide_vol, last3_only,
+            tuition_bundle=month_tuition,
+            inc_tuition=inc_tui,
         )
         st.markdown(grid_html, unsafe_allow_html=True)
 
-        st.caption("범례: 🟣 내 일정(D-Day) · 🟢 리밸런싱 · 🟡 만기·수수료 · 🔴 야간 변동성 · ⚪ 휴장 · 🔵 보강 · 🚫 결석예정 (우측 상단 시각 = 학원 출근)")
+        st.caption("범례: 🚨 원비 미납 · 💰 원비 예정 · ✅ 원비 완료(Y) · 🟣 내 일정 · 🟢 리밸런싱 · 🟡 만기 · 🔴 변동성 · 🔵 보강 · 🚫 결석")
 
-        # 하단: 선택한 날짜 상세 보기 & 바로 이동
+        # 하단: 선택한 날짜 상세 보기 & 바로 Y/X 처리
         with st.container(border=True):
             dc1, dc2, dc3 = st.columns([2.2, 3.8, 2.0])
             dc1.date_input(
@@ -859,16 +1171,124 @@ def render():
             insp_acad_txt = ", ".join(f"{b['start']}~{b['end']}" for b in insp_acad) if insp_acad else "휴강"
             st.markdown(f"**{inspect_d.year}년 {inspect_d.month}월 {inspect_d.day}일 ({DAY_KO[inspect_d.weekday()]})** &nbsp;·&nbsp; 🏫 학원: `{insp_acad_txt}`")
 
-            insp_evs = _get_events_on_date(state, inspect_d, inc_p, inc_f, inc_mk, hide_vol, last3_only=False)
+            insp_tuition = _load_tuition(inspect_d.year)
+            insp_evs = _get_events_on_date(
+                state, inspect_d, inc_p, inc_f, inc_mk, hide_vol, last3_only=False,
+                tuition_bundle=insp_tuition,
+                inc_tuition=inc_tui,
+                ref_today=today_d,
+                include_excluded_tuition=True,
+            )
             if not insp_evs:
                 st.caption("선택한 날짜에 등록된 일정이 없습니다.")
             else:
                 for item in insp_evs:
-                    strike = "~~" if item.get("done") else ""
-                    det = f" — *{item['detail']}*" if item.get("detail") else ""
-                    st.markdown(f"• {strike}**{item['label']}**{strike}{det}")
+                    if item.get("tuitionItem"):
+                        t_it = item["tuitionItem"]
+                        t_info = item["tuitionInfo"]
+                        ic1, ic2 = st.columns([3.8, 2.2])
+                        strike = "~~" if item.get("done") else ""
+                        ic1.markdown(f"• {strike}**{item['label']}**{strike} — *{item['detail']}*")
+                        with ic2:
+                            _render_tuition_action_buttons(
+                                inspect_d.year, t_it, inspect_d.month, t_info["status"], t_info["note"],
+                                key_prefix=f"mcal_det_{inspect_d.isoformat()}", show_reset=True,
+                            )
+                    else:
+                        strike = "~~" if item.get("done") else ""
+                        det = f" — *{item['detail']}*" if item.get("detail") else ""
+                        st.markdown(f"• {strike}**{item['label']}**{strike}{det}")
 
-    # ==================== TAB 3: D-Day ====================
+    # ==================== TAB 3: 💰 원비 납부 (시트 양방향 Y/X) ====================
+    with tab_tuition:
+        tc1, tc2, tc3 = st.columns([1.4, 1.4, 3.2])
+        t_year = tc1.number_input("연도", min_value=2024, max_value=2035, value=today_d.year, step=1, key="tui_year")
+        t_month = tc2.selectbox("월 선택", list(range(1, 13)), index=today_d.month - 1, format_func=lambda m: f"{m}월", key="tui_month")
+        t_filter = tc3.radio(
+            "보기 필터",
+            ["🚨 미납만", "미납 + 납부예정", "전체 학생", "⛔ 제외(X)만"],
+            horizontal=True,
+            index=1,
+            key="tui_filter",
+        )
+
+        t_bundle = _load_tuition(int(t_year))
+        if t_bundle.get("needsAppsScriptUpdate"):
+            st.warning("상단 안내대로 Apps Script를 최신 버전으로 배포한 뒤 새로고침해 주세요.")
+        elif t_bundle.get("error"):
+            st.error(f"납부내역 조회 오류: {t_bundle['error']}")
+        elif not t_bundle.get("exists"):
+            st.info(f"구글 시트(`학원`)에 `{t_bundle['sheetName']}` 탭이 아직 없습니다.")
+        else:
+            t_items = t_bundle.get("items", [])
+            evaluated = []
+            for it in t_items:
+                info = _tuition_cell_state(it, int(t_year), int(t_month), today_d)
+                evaluated.append((it, info))
+
+            ov_items = [(it, inf) for it, inf in evaluated if inf["code"] == "overdue"]
+            paid_items = [(it, inf) for it, inf in evaluated if inf["code"] == "paid"]
+            up_items = [(it, inf) for it, inf in evaluated if inf["code"] in ("due_today", "upcoming", "no_date")]
+            ex_items = [(it, inf) for it, inf in evaluated if inf["code"] == "excluded"]
+
+            ov_amt = sum(int(it.get("amount", 0) or 0) for it, _ in ov_items)
+            paid_amt = sum(int(it.get("amount", 0) or 0) for it, _ in paid_items)
+            up_amt = sum(int(it.get("amount", 0) or 0) for it, _ in up_items)
+
+            tk1, tk2, tk3, tk4 = st.columns(4)
+            tk1.metric("🚨 미납", f"{len(ov_items)}명", f"{ov_amt:,}원")
+            tk2.metric("✅ 납입완료 (Y)", f"{len(paid_items)}명", f"{paid_amt:,}원")
+            tk3.metric("⏳ 납부예정·미지정", f"{len(up_items)}명", f"{up_amt:,}원")
+            tk4.metric("⛔ 미납입 제외 (X)", f"{len(ex_items)}명")
+
+            st.caption(f"연동 시트: `학원` → **`{t_bundle['sheetName']}`** ({t_month}월 열) · 버튼 클릭 시 구글 시트에 `Y` 또는 `X`(사유 메모 포함)가 자동 입력됩니다.")
+
+            if t_filter == "🚨 미납만":
+                shown = ov_items
+            elif t_filter == "미납 + 납부예정":
+                shown = ov_items + up_items
+            elif t_filter == "⛔ 제외(X)만":
+                shown = ex_items
+            else:
+                # 미납 → 오늘/예정 → 완료 → 제외 순 정렬
+                order_rank = {"overdue": 0, "due_today": 1, "upcoming": 2, "no_date": 3, "paid": 4, "excluded": 5}
+                shown = sorted(evaluated, key=lambda x: (order_rank.get(x[1]["code"], 9), x[0].get("dueDay") or 99, x[0].get("rowNum", 0)))
+
+            if not shown:
+                st.success("해당 조건에 맞는 학생이 없습니다.")
+            else:
+                for it, info in shown:
+                    code = info["code"]
+                    with st.container(border=True):
+                        r1, r2 = st.columns([3.8, 2.2])
+                        g_lbl = f"[{it['grade']}] " if it.get("grade") else ""
+                        d_lbl = f"매월 {it['dueDay']}일" if it.get("dueDay") else "납부일 미입력"
+                        a_lbl = f"{int(it['amount']):,}원" if it.get("amount") else "금액 미입력"
+
+                        if code == "overdue":
+                            badge = f"🚨 미납 ({abs(info['diffDays'])}일 경과)"
+                        elif code == "due_today":
+                            badge = "💰 오늘 납부일"
+                        elif code == "upcoming":
+                            badge = f"⏳ D-{info['diffDays']}"
+                        elif code == "paid":
+                            badge = "✅ 납입완료 (Y)"
+                        elif code == "excluded":
+                            badge = f"⛔ 제외 (X)" + (f" · {info['note']}" if info["note"] else "")
+                        else:
+                            badge = "📝 납부일 미입력"
+
+                        strike = "~~" if code in ("paid", "excluded") else ""
+                        r1.markdown(f"**{g_lbl}{strike}{it['name']}{strike}** &nbsp; `{badge}`")
+                        r1.caption(f"{d_lbl} · {a_lbl} · 시트 {it['rowNum']}행")
+
+                        with r2:
+                            _render_tuition_action_buttons(
+                                int(t_year), it, int(t_month), info["status"], info["note"],
+                                key_prefix="tab_tui", show_reset=True,
+                            )
+
+    # ==================== TAB 4: D-Day ====================
     with tab_dday:
         with st.expander("➕ 새 내 일정 (D-Day) 추가", expanded=False):
             with st.form("add_personal_form", clear_on_submit=True):
@@ -943,7 +1363,7 @@ def render():
                         _save_state(state, "일정을 삭제했습니다.")
                         st.rerun()
 
-    # ==================== TAB 4: 금융 ====================
+    # ==================== TAB 5: 금융 ====================
     with tab_fin:
         with st.expander("➕ 새 금융 일정 추가", expanded=False):
             with st.form("add_fin_form", clear_on_submit=True):
@@ -991,7 +1411,7 @@ def render():
                         _save_state(state, "금융 일정을 삭제했습니다.")
                         st.rerun()
 
-    # ==================== TAB 5: 설정 (시간표 · 백업/복원) ====================
+    # ==================== TAB 6: 설정 (시간표 · 백업/복원) ====================
     with tab_cfg:
         st.markdown("#### 🏫 요일별 학원 수업 시간 수정")
         st.caption("예: `16:00-21:30` (여러 타임은 쉼표로 구분: `16:00-18:30, 20:00-22:30`)")
