@@ -15,12 +15,14 @@ QUICK_MEALS = [
     ("🍝 데체코 통밀 파스타", "데체코 통밀 파스타 (홈메이드 소스)", "clean"),
     ("🥪 서브웨이 위트(속파기)", "서브웨이 위트빵 속파기 + 야채추가 + 레드와인식초·후추", "clean"),
     ("🫐 블루베리·샐러드 (항산화)", "냉동 블루베리 + 치킨텐더 샐러드", "clean"),
+    ("🍅 포미 토마토주스 (항산화)", "포미 토마토주스 (100% 무가당)", "clean"),
+    ("🥚 계란·두부·닭가슴살", "삶은 계란 + 두부·닭가슴살", "clean"),
     ("☕ 아메리카노 (단식유지)", "블랙 아메리카노", "fasting"),
 ]
 
 GOAL_TAGS = ["체중감량", "항산화", "성기능개선"]
 
-# 100% 집에서 하기 편한 홈트 루틴 (유산소 외출 제외, 플랭크 코어 추가)
+# 100% 집에서 하기 편한 홈트 루틴 (수축·이완 반복 코어 운동 '바이시클 크런치' 적용)
 DEFAULT_ROUTINES = [
     {
         "id": "rt_jj",
@@ -44,9 +46,9 @@ DEFAULT_ROUTINES = [
         "minutes": 6,
     },
     {
-        "id": "rt_plk",
-        "name": "플랭크 (코어 버티기)",
-        "target": "60초 × 3세트",
+        "id": "rt_cr",
+        "name": "바이시클 크런치 (코어 수축·이완)",
+        "target": "20회 × 3세트",
         "tags": ["체중감량", "성기능개선"],
         "minutes": 5,
     },
@@ -66,16 +68,40 @@ DEFAULT_ROUTINES = [
     },
 ]
 
-# 자동 음식 품질 판정 키워드
-CLEAN_FOOD_RE = re.compile(
-    r"알목심|후지|목심|그레스|소고기|듀록|오리|닭가슴살|닭|치킨텐더|계란|달걀|두부|연어|고등어|생선|회|"
-    r"샐러드|현미|잡곡|통밀|데체코|채소|잎채소|야채|브로콜리|토마토|올리브|아보카도|"
-    r"속\s*파기|위트|당면\s*제외|반공기|국물\s*반|배추김치|식초|블루베리|베리|견과|아몬드|호두|소량"
+# 1단계: 건강한 복합 표현 (주스·빵·와인·초콜릿 등의 오탐 방지 + 클린 인정)
+CLEAN_COMPOUND_RE = re.compile(
+    r"(?:포미\s*)?토마토\s*주스|포미\s*토마토|야채\s*주스|채소\s*주스|해독\s*주스|abc\s*주스|abc주스|"
+    r"무가당\s*(?:토마토|야채|채소|레몬|석류|과채)?\s*주스|100%\s*(?:토마토|야채|채소|레몬|석류)?\s*주스|"
+    r"착즙\s*(?:토마토|야채|채소|레몬|석류)\s*주스|레몬\s*주스|석류\s*주스|"
+    r"(?:레드\s*)?와인\s*식초|사과\s*식초|발사믹\s*식초|애사비|"
+    r"통밀\s*빵|호밀\s*빵|위트\s*빵|속\s*판\s*빵|속\s*파기|사워도우|오트밀\s*빵|단백질\s*빵|"
+    r"다크\s*초콜릿|카카오\s*닙스",
+    re.IGNORECASE,
 )
+
+# 1-2단계: 중립 보호 표현 (감점은 막되 단독 가점은 주지 않음)
+NEUTRAL_COMPOUND_RE = re.compile(
+    r"제로\s*(?:콜라|사이다|탄산|음료|슈거)|무설탕|무가당|저당",
+    re.IGNORECASE,
+)
+
+# 2단계: 일반 클린·고단백·항산화 식품 키워드
+CLEAN_FOOD_RE = re.compile(
+    r"알목심|후지|목심|그레스|소고기|한우|듀록|오리|닭가슴살|닭안심|치킨텐더|계란|달걀|두부|연어|고등어|참치|생선|회|오징어|새우|"
+    r"샐러드|현미|잡곡|통밀|데체코|오트밀|귀리|채소|잎채소|야채|브로콜리|양배추|토마토|방울토마토|올리브|아보카도|마늘|양파|"
+    r"위트|당면\s*제외|반공기|국물\s*반|배추김치|식초|블루베리|라즈베리|베리|견과|아몬드|호두|호박씨|그릭요거트|요거트|포미|소량",
+    re.IGNORECASE,
+)
+
+# 3단계: 실제 주의 식품 키워드 (보호된 복합 표현 제거 후 검사)
 WARN_FOOD_RE = re.compile(
-    r"라면|짜파게티|짜장|짬뽕|떡볶이|튀김|돈까스|피자|햄버거|버거|후라이드|양념치킨|치맥|"
-    r"내장|곱창|막창|대창|순대|야식|과자|빵|케이크|도넛|디저트|아이스크림|초콜릿|"
-    r"콜라|사이다|탄산|주스|밀크티|믹스커피|설탕|맥주|소주|하이볼|위스키|와인|음주|술"
+    r"라면|짜파게티|불닭|짜장면|짬뽕|떡볶이|튀김|돈까스|돈가스|피자|햄버거|버거|후라이드|양념치킨|치맥|"
+    r"내장|곱창|막창|대창|순대|야식|과자|감자칩|스낵|젤리|사탕|"
+    r"식빵|단팥빵|크림빵|소보로|카스테라|페이스트리|크루아상|케이크|도넛|와플|마카롱|쿠키|디저트|아이스크림|밀크\s*초콜릿|"
+    r"과일\s*주스|오렌지\s*주스|망고\s*주스|포도\s*주스|가당\s*주스|에이드|스무디|프라푸치노|"
+    r"콜라|사이다|탄산음료|밀크티|믹스커피|에너지음료|액상과당|설탕\s*시럽|"
+    r"맥주|소주|막걸리|하이볼|위스키|칵테일|와인(?!\s*식초)|음주|술자리",
+    re.IGNORECASE,
 )
 
 QUALITY_OPTIONS = {
@@ -149,14 +175,14 @@ def _get_routines(state: dict) -> list[dict]:
         state["exerciseRoutines"] = routines
         return routines
 
-    # 기존 '식후 빠르게 걷기 (유산소)'(rt_wk)가 그대로 남아 있다면 홈트 코어(플랭크)로 자동 교체
+    # 기존 '식후 걷기(rt_wk)' 또는 '플랭크(rt_plk)'가 남아 있으면 수축·이완 코어(바이시클 크런치)로 자동 교체
     replaced = False
     for i, r in enumerate(routines):
-        if r.get("id") == "rt_wk":
+        if r.get("id") in ("rt_wk", "rt_plk"):
             routines[i] = {
-                "id": "rt_plk",
-                "name": "플랭크 (코어 버티기)",
-                "target": "60초 × 3세트",
+                "id": "rt_cr",
+                "name": "바이시클 크런치 (코어 수축·이완)",
+                "target": "20회 × 3세트",
                 "tags": ["체중감량", "성기능개선"],
                 "minutes": 5,
             }
@@ -203,13 +229,25 @@ def _classify_meal(meal: dict) -> tuple[str, str]:
         return q, lbl_map[q]
 
     text = f"{meal.get('menu', '')} {meal.get('note', '')}"
-    warn_matches = WARN_FOOD_RE.findall(text)
-    clean_matches = CLEAN_FOOD_RE.findall(text)
 
-    if warn_matches:
-        return "warn", f"주의감지({warn_matches[0]})"
-    if clean_matches:
-        return "clean", f"클린감지({clean_matches[0]})"
+    # 1) 건강한/중립 복합 표현(포미토마토주스, 위트빵, 레드와인식초, 제로콜라 등) 먼저 마스킹
+    compound_hits = CLEAN_COMPOUND_RE.findall(text)
+    masked_text = CLEAN_COMPOUND_RE.sub(" ", text)
+    masked_text = NEUTRAL_COMPOUND_RE.sub(" ", masked_text)
+
+    # 2) 마스킹된 텍스트에서 주의 식품 탐지
+    warn_hits = WARN_FOOD_RE.findall(masked_text)
+    if warn_hits:
+        return "warn", f"주의감지({warn_hits[0]})"
+
+    # 3) 클린 복합 표현 또는 일반 클린 식품 탐지
+    if compound_hits:
+        return "clean", f"클린감지({compound_hits[0]})"
+
+    clean_hits = CLEAN_FOOD_RE.findall(masked_text)
+    if clean_hits:
+        return "clean", f"클린감지({clean_hits[0]})"
+
     return "normal", "일반식"
 
 
@@ -332,7 +370,6 @@ def _evaluate_day(state: dict, d_str: str) -> dict:
         diet_note = "식사 기록 대기"
         diet_breakdown = "아직 기록된 식사가 없습니다."
     else:
-        # (A) 단식·시간창 점수 (최대 15점)
         fast_pts = 10
         if within_8h:
             fast_pts += 3
@@ -344,7 +381,6 @@ def _evaluate_day(state: dict, d_str: str) -> dict:
             fast_pts -= 4
         fast_pts = max(2, min(15, fast_pts))
 
-        # (B) 음식 품질 점수 (최대 20점: 기본 14 + 클린 끼니당 +3 / 주의 끼니당 -5)
         food_pts = 14 + min(6, clean_cnt * 3) - (warn_cnt * 5)
         food_pts = max(2, min(20, food_pts))
 
@@ -357,7 +393,7 @@ def _evaluate_day(state: dict, d_str: str) -> dict:
             f"(🟢클린 {clean_cnt} · 🟡일반 {normal_cnt} · 🔴주의 {warn_cnt})"
         )
 
-    # 3) 운동·루틴 체크 (15점)
+    # 3) 홈트 체크 (15점)
     done_c = ex_stat["done"]
     tot_c = max(1, ex_stat["total"])
     ratio = done_c / tot_c
@@ -406,9 +442,9 @@ def _evaluate_day(state: dict, d_str: str) -> dict:
     if s_stat["count"] > 0 and s_stat["totalMin"] < 420:
         tips.append("😴 수면 7시간 미만입니다. 낮잠 20~30분 또는 취침 시각 앞당기기를 권장합니다.")
     if done_c < 3:
-        tips.append("🏃 집에서 하는 홈트(피티·스쿼트·버피·플랭크·케겔·브릿지) 중 최소 3가지 이상 체크해 보세요.")
+        tips.append("🏃 집에서 하는 홈트(피티·스쿼트·버피·바이시클 크런치·케겔·브릿지) 중 최소 3가지 이상 체크해 보세요.")
     if cigar_load > 1.2:
-        tips.append("🚬 오늘 흡연량이 기준을 넘겼습니다. 수분 섭취와 항산화 식단(블루베리·잎채소)을 챙겨 주세요.")
+        tips.append("🚬 오늘 흡연량이 기준을 넘겼습니다. 수분 섭취와 항산화 식단(토마토주스·블루베리·잎채소)을 챙겨 주세요.")
     if not tips:
         tips.append("✨ 수면·식단·운동·시가 밸런스가 매우 안정적입니다.")
 
@@ -613,7 +649,7 @@ def render():
                     _save_state(state, "시가 메모를 저장했습니다.")
                     st.rerun()
 
-            # 3) 홈트 전용 체크리스트 (유산소 제외 · 플랭크 코어 포함)
+            # 3) 홈트 전용 체크리스트 (바이시클 크런치 수축·이완 코어 포함)
             with st.container(border=True):
                 ex_s = _exercise_stats(state, sel_str)
                 checks = log["exerciseChecks"]
@@ -679,7 +715,7 @@ def render():
                             st.rerun()
 
                     with st.form("add_routine_item_form", clear_on_submit=True):
-                        rn = st.text_input("운동명", placeholder="예: 데드버그 / 레그레이즈 / 팔굽혀펴기")
+                        rn = st.text_input("운동명", placeholder="예: 레그레이즈 / 데드버그 / 팔굽혀펴기")
                         c1, c2 = st.columns([2.5, 1.2])
                         rt = c1.text_input("목표 횟수·시간", placeholder="예: 15회 × 3세트")
                         rm = c2.number_input("예상(분)", 1, 120, 5)
@@ -701,7 +737,7 @@ def render():
                         _save_state(state, "기본 홈트 6종으로 초기화했습니다.")
                         st.rerun()
 
-        # 우측: 식단(음식 품질 자동+수동 판정) & 16:8 간헐적 단식 + 메모
+        # 우측: 식단(음식 품질 정밀 자동판정 + 원클릭 등급 전환) & 16:8 단식 + 메모
         with col_r:
             with st.container(border=True):
                 st.markdown("**🥗 식단 (음식 품질 자동반영) & 16:8 단식**")
@@ -730,11 +766,17 @@ def render():
                 st.divider()
                 sorted_meals = sorted(enumerate(log["meals"]), key=lambda x: _time_to_min(x[1].get("time", "00:00")))
                 badge_icon = {"fasting": "☕", "clean": "🟢", "normal": "🟡", "warn": "🔴"}
+                cycle_next = {"clean": "normal", "normal": "warn", "warn": "clean"}
                 for orig_idx, m in sorted_meals:
                     g_code, g_reason = _classify_meal(m)
-                    mc1, mc2 = st.columns([5, 1])
+                    mc1, mc2, mc3 = st.columns([4.4, 0.9, 0.9])
                     mc1.write(f"• **{m.get('time')}** {badge_icon.get(g_code, '🟡')} {m.get('menu')}  `{g_reason}`")
-                    if mc2.button("삭제", key=f"del_meal_{sel_str}_{orig_idx}", use_container_width=True):
+                    if not m.get("isFastingKeep"):
+                        if mc2.button("🔄", key=f"tog_meal_{sel_str}_{orig_idx}", help="클린(🟢)→일반(🟡)→주의(🔴) 등급 수동 전환", use_container_width=True):
+                            m["quality"] = cycle_next.get(g_code, "clean")
+                            _save_state(state, "식사 등급을 변경했습니다.")
+                            st.rerun()
+                    if mc3.button("삭제", key=f"del_meal_{sel_str}_{orig_idx}", use_container_width=True):
                         log["meals"].pop(orig_idx)
                         _save_state(state, "식사 기록을 삭제했습니다.")
                         st.rerun()
@@ -742,7 +784,7 @@ def render():
                 with st.form(f"add_meal_{sel_str}", clear_on_submit=True):
                     c1, c2 = st.columns([1.3, 3.7])
                     m_time = c1.text_input("시각", value=_now_kst().strftime("%H:%M"))
-                    m_menu = c2.text_input("메뉴 입력", placeholder="예: 호주산 알목심 200g / 엄마집 된장찌개 / 라면")
+                    m_menu = c2.text_input("메뉴 입력", placeholder="예: 포미토마토주스 / 호주산 알목심 / 라면")
                     c3, c4 = st.columns([2.6, 2.4])
                     m_qual = c3.selectbox(
                         "음식 품질 판정",
