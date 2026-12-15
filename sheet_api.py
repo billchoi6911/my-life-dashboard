@@ -1,6 +1,8 @@
 import requests
 import streamlit as st
 
+_UNSET = object()
+
 
 def is_configured() -> bool:
     return bool(st.secrets.get("BRIDGE_URL", "").strip() and st.secrets.get("BRIDGE_TOKEN", "").strip())
@@ -86,13 +88,39 @@ def get_cigar_inv() -> list:
     return res.get("items", [])
 
 
-def update_cigar_item(brand: str, name: str, qty: int | None = None, is_incoming: bool | None = None) -> dict:
+def get_cigar_inv_bundle() -> dict:
+    res = bridge_get("get_cigar_inv")
+    return {
+        "items": res.get("items", []),
+        "hasMetaCols": res.get("hasMetaCols"),  # None이면 구버전 Apps Script
+    }
+
+
+def update_cigar_item(
+    brand: str,
+    name: str,
+    qty: int | None = None,
+    is_incoming: bool | None = None,
+    last_purchase_date=_UNSET,
+    last_purchase_qty=_UNSET,
+    source=_UNSET,
+) -> dict:
     payload = {"action": "update_cigar_item", "brand": brand, "name": name}
     if qty is not None:
         payload["qty"] = int(qty)
     if is_incoming is not None:
         payload["isIncoming"] = bool(is_incoming)
+    if last_purchase_date is not _UNSET:
+        payload["lastPurchaseDate"] = str(last_purchase_date or "").strip()
+    if last_purchase_qty is not _UNSET:
+        payload["lastPurchaseQty"] = None if (last_purchase_qty is None or last_purchase_qty == "") else int(last_purchase_qty)
+    if source is not _UNSET:
+        payload["source"] = str(source or "").strip()
     return bridge_post(payload)
+
+
+def seed_cigar_meta(overwrite: bool = False) -> dict:
+    return bridge_post({"action": "seed_cigar_meta", "overwrite": bool(overwrite)})
 
 
 def get_books() -> dict:
