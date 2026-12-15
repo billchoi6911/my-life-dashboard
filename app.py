@@ -45,7 +45,7 @@ if not st.session_state["authenticated"]:
 MENU_ITEMS = [
     "📅 캘린더",
     "🏥 건강",
-    "🚬 재고 (서산시가하우스)",
+    "🚬 시가샵 관리",
     "📊 자산 (종합 성과)",
 ]
 
@@ -78,7 +78,7 @@ if selected == "📅 캘린더":
     calendar_view.render()
 elif selected == "🏥 건강":
     health_view.render()
-elif selected == "🚬 재고 (서산시가하우스)":
+elif selected == "🚬 시가샵 관리":
     cigar_view.render()
 elif selected == "📊 자산 (종합 성과)":
     asset_view.render()

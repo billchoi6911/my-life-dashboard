@@ -123,6 +123,38 @@ def get_cigar_cashflow() -> dict:
     return bridge_get("get_cigar_cashflow")
 
 
+def get_cigar_customers() -> dict:
+    return bridge_get("get_cigar_customers")
+
+
+def record_cigar_sale(
+    sale_date: str,
+    total_amount: int,
+    items: list[dict],
+    customer: dict | None = None,
+    summary_note: str = "",
+) -> dict:
+    payload = {
+        "action": "record_cigar_sale",
+        "saleDate": str(sale_date).strip(),
+        "totalAmount": int(total_amount),
+        "items": items or [],
+        "customer": customer,
+        "summaryNote": str(summary_note or "").strip(),
+    }
+    return bridge_post(payload)
+
+
+def add_cigar_customer(name: str, phone: str, initial_amount: int = 0, note: str = "") -> dict:
+    return bridge_post({
+        "action": "add_cigar_customer",
+        "name": str(name).strip(),
+        "phone": str(phone).strip(),
+        "initialAmount": int(initial_amount or 0),
+        "note": str(note or "").strip(),
+    })
+
+
 def seed_cigar_meta(overwrite: bool = False) -> dict:
     return bridge_post({"action": "seed_cigar_meta", "overwrite": bool(overwrite)})
 
