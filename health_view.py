@@ -17,7 +17,52 @@ QUICK_MEALS = [
     ("☕ 아메리카노 (단식유지)", "블랙 아메리카노"),
 ]
 
-EXERCISE_TYPES = ["팔벌려뛰기(피티)", "맨몸스쿼트", "버피", "걷기·유산소", "근력·기타"]
+GOAL_TAGS = ["체중감량", "항산화", "성기능개선"]
+
+DEFAULT_ROUTINES = [
+    {
+        "id": "rt_jj",
+        "name": "팔벌려뛰기 (피티)",
+        "target": "50회 × 2세트",
+        "tags": ["체중감량", "항산화"],
+        "minutes": 5,
+    },
+    {
+        "id": "rt_sq",
+        "name": "맨몸 스쿼트",
+        "target": "30회 × 3세트",
+        "tags": ["체중감량", "성기능개선"],
+        "minutes": 7,
+    },
+    {
+        "id": "rt_bp",
+        "name": "버피 테스트",
+        "target": "15회 × 2세트",
+        "tags": ["체중감량", "항산화"],
+        "minutes": 6,
+    },
+    {
+        "id": "rt_kg",
+        "name": "케겔 운동 (골반저근)",
+        "target": "10초 유지 × 15회",
+        "tags": ["성기능개선"],
+        "minutes": 5,
+    },
+    {
+        "id": "rt_br",
+        "name": "글루트 브릿지 (힙 쓰러스트)",
+        "target": "20회 × 2세트",
+        "tags": ["성기능개선", "체중감량"],
+        "minutes": 5,
+    },
+    {
+        "id": "rt_wk",
+        "name": "식후 빠르게 걷기 (유산소)",
+        "target": "15~20분",
+        "tags": ["항산화", "체중감량"],
+        "minutes": 15,
+    },
+]
 
 
 def _now_kst() -> datetime:
@@ -53,13 +98,35 @@ def _fmt_hm(minutes: int | None) -> str:
     return f"{h}시간 {r}분" if h > 0 else f"{r}분"
 
 
+def _clone_default_routines() -> list[dict]:
+    return [
+        {
+            "id": r["id"],
+            "name": r["name"],
+            "target": r["target"],
+            "tags": list(r["tags"]),
+            "minutes": r["minutes"],
+        }
+        for r in DEFAULT_ROUTINES
+    ]
+
+
 def _default_state() -> dict:
     return {
         "dailyLogs": {},
         "weightLogs": [],
         "checkups": [],
+        "exerciseRoutines": _clone_default_routines(),
         "updatedAt": 0,
     }
+
+
+def _get_routines(state: dict) -> list[dict]:
+    routines = state.get("exerciseRoutines")
+    if not isinstance(routines, list) or len(routines) == 0:
+        routines = _clone_default_routines()
+        state["exerciseRoutines"] = routines
+    return routines
 
 
 def _get_day_log(state: dict, d_str: str) -> dict:
@@ -69,6 +136,9 @@ def _get_day_log(state: dict, d_str: str) -> dict:
             "sleeps": [],
             "meals": [],
             "cigars": 0,
+            "cigarillos": 0,
+            "cigarMemo": "",
+            "exerciseChecks": {},
             "exercises": [],
             "memo": "",
         }
@@ -76,6 +146,10 @@ def _get_day_log(state: dict, d_str: str) -> dict:
     log.setdefault("sleeps", [])
     log.setdefault("meals", [])
     log.setdefault("cigars", 0)
+    log.setdefault("cigarillos", 0)
+    log.setdefault("cigarMemo", "")
+    if not isinstance(log.get("exerciseChecks"), dict):
+        log["exerciseChecks"] = {}
     log.setdefault("exercises", [])
     log.setdefault("memo", "")
     return log
@@ -121,9 +195,30 @@ def _fasting_stats(state: dict, d_str: str) -> dict:
     return {"fastingMin": fasting_min, "eatingWindowMin": window_min, "firstMeal": first_m, "lastMeal": last_m, "nextFastEnd": next_end}
 
 
-def _exercise_min(state: dict, d_str: str) -> int:
+def _exercise_stats(state: dict, d_str: str) -> dict:
     log = _get_day_log(state, d_str)
-    return sum(int(x.get("minutes", 0) or 0) for x in log.get("exercises", []))
+    routines = _get_routines(state)
+    checks = log.get("exerciseChecks", {})
+
+    done_items = [r for r in routines if checks.get(r["id"])]
+    done_cnt = len(done_items)
+    total_cnt = len(routines)
+    routine_min = sum(int(r.get("minutes", 5) or 5) for r in done_items)
+    legacy_min = sum(int(x.get("minutes", 0) or 0) for x in log.get("exercises", []))
+    total_min = routine_min + legacy_min
+
+    goal_hits = {}
+    for g in GOAL_TAGS:
+        g_all = [r for r in routines if g in (r.get("tags") or [])]
+        g_done = [r for r in done_items if g in (r.get("tags") or [])]
+        goal_hits[g] = (len(g_done), len(g_all))
+
+    return {
+        "done": done_cnt,
+        "total": total_cnt,
+        "minutes": total_min,
+        "goalHits": goal_hits,
+    }
 
 
 def _evaluate_day(state: dict, d_str: str) -> dict:
@@ -135,8 +230,9 @@ def _evaluate_day(state: dict, d_str: str) -> dict:
     log = _get_day_log(state, d_str)
     s_stat = _sleep_stats(state, d_str)
     f_stat = _fasting_stats(state, d_str)
-    ex_min = _exercise_min(state, d_str)
+    ex_stat = _exercise_stats(state, d_str)
     cigars = int(log.get("cigars", 0) or 0)
+    cigarillos = int(log.get("cigarillos", 0) or 0)
 
     caloric = sorted(
         [m for m in log.get("meals", []) if not m.get("isFastingKeep")],
@@ -181,23 +277,43 @@ def _evaluate_day(state: dict, d_str: str) -> dict:
         else:
             diet_note = f"식사 {len(caloric)}건"
 
-    # 3) 운동·활동 (15점)
-    if ex_min >= 30:
-        ex_score, ex_note = 15, f"{ex_min}분 달성"
-    elif ex_min >= 10:
-        ex_score, ex_note = 12, f"{ex_min}분 기록"
+    # 3) 운동·루틴 체크 (15점)
+    done_c = ex_stat["done"]
+    tot_c = max(1, ex_stat["total"])
+    ratio = done_c / tot_c
+    if done_c >= 4 or ratio >= 0.75 or ex_stat["minutes"] >= 30:
+        ex_score = 15
+        ex_note = f"{done_c}/{tot_c} 완료 ✓ ({ex_stat['minutes']}분)"
+    elif done_c >= 2 or ratio >= 0.4 or ex_stat["minutes"] >= 15:
+        ex_score = 12
+        ex_note = f"{done_c}/{tot_c} 완료 ({ex_stat['minutes']}분)"
+    elif done_c >= 1 or ex_stat["minutes"] >= 5:
+        ex_score = 9
+        ex_note = f"{done_c}/{tot_c} 진행중"
     elif is_today and now_min < 18 * 60:
-        ex_score, ex_note = 13, "오후·식후 예정"
+        ex_score = 11
+        ex_note = "오후·식후 예정"
     else:
-        ex_score, ex_note = 8, "운동 미기록"
+        ex_score = 6
+        ex_note = "운동 미완료"
 
-    # 4) 시가 관리 (20점)
-    if cigars == 0:
-        cigar_score, cigar_note = 20, "0개비 (최적)"
-    elif cigars == 1:
-        cigar_score, cigar_note = 15, "1개비 (절제)"
+    # 4) 시가 & 시가릴로 관리 (20점) — 시가 1.0 / 시가릴로 0.4 환산
+    cigar_load = cigars * 1.0 + cigarillos * 0.4
+    if cigar_load == 0:
+        cigar_score = 20
+        cigar_note = "휴연 (0개비 · 최적)"
+    elif cigar_load <= 0.8:
+        cigar_score = 17
+        cigar_note = f"시가릴로 {cigarillos}개비 (양호)"
+    elif cigar_load <= 1.2:
+        cigar_score = 14
+        cigar_note = f"시가 {cigars} · 릴로 {cigarillos} (절제)"
+    elif cigar_load <= 2.0:
+        cigar_score = 10
+        cigar_note = f"시가 {cigars} · 릴로 {cigarillos} (주의)"
     else:
-        cigar_score, cigar_note = 8, f"{cigars}개비 (주의)"
+        cigar_score = 6
+        cigar_note = f"시가 {cigars} · 릴로 {cigarillos} (과다)"
 
     total = max(0, min(100, sleep_score + diet_score + ex_score + cigar_score))
     grade = "S" if total >= 90 else ("A" if total >= 80 else ("B" if total >= 68 else "C"))
@@ -207,10 +323,10 @@ def _evaluate_day(state: dict, d_str: str) -> dict:
         tips.append(f"⏱️ 16:8 단식 유지 — 다음 첫 식사 가능 시각은 **{f_stat['nextFastEnd']}**입니다.")
     if s_stat["count"] > 0 and s_stat["totalMin"] < 420:
         tips.append("😴 수면 7시간 미만입니다. 낮잠 20~30분 또는 취침 시각 앞당기기를 권장합니다.")
-    if ex_min < 10:
-        tips.append("🏃 홈트 루틴(팔벌려뛰기·맨몸스쿼트·버피) 10~20분 기록해 보세요.")
-    if cigars >= 2:
-        tips.append("🚬 오늘 시가 2개비 이상 기록되었습니다. 수분 섭취를 늘려 주세요.")
+    if done_c < 3:
+        tips.append("🏃 체중감량·항산화·성기능개선 루틴을 체크하며 최소 3가지 이상 완료해 보세요.")
+    if cigar_load > 1.2:
+        tips.append("🚬 오늘 흡연량이 기준을 넘겼습니다. 수분 섭취와 항산화 식단(블루베리·잎채소)을 챙겨 주세요.")
     if not tips:
         tips.append("✨ 수면·식단·운동·시가 밸런스가 매우 안정적입니다.")
 
@@ -244,6 +360,7 @@ def _load_state(force: bool = False) -> dict:
         except Exception as e:
             st.warning(f"구글 시트에서 건강 데이터를 불러오지 못했습니다: {e}")
 
+    _get_routines(state)
     st.session_state["health_state"] = state
     return state
 
@@ -258,15 +375,19 @@ def _save_state(state: dict, msg: str = "건강 기록이 구글 시트에 저�
                 l = _get_day_log(state, d_str)
                 ev = _evaluate_day(state, d_str)
                 s_stat = _sleep_stats(state, d_str)
-                ex_m = _exercise_min(state, d_str)
+                ex_s = _exercise_stats(state, d_str)
+                c_cnt = int(l.get("cigars", 0) or 0)
+                r_cnt = int(l.get("cigarillos", 0) or 0)
+                smoke_lbl = "0" if (c_cnt == 0 and r_cnt == 0) else f"시가 {c_cnt} / 릴로 {r_cnt}"
+                ex_lbl = f"{ex_s['done']}/{ex_s['total']} ({ex_s['minutes']}분)"
                 daily_rows.append([
                     d_str,
                     ev["total"],
                     ev["grade"],
                     s_stat["totalMin"],
                     len(l.get("meals", [])),
-                    int(l.get("cigars", 0) or 0),
-                    ex_m,
+                    smoke_lbl,
+                    ex_lbl,
                     l.get("memo", ""),
                 ])
             sheet_api.set_health(state, daily_rows)
@@ -304,6 +425,7 @@ def render():
         sel_d: date = st.session_state["health_sel_date"]
         sel_str = sel_d.isoformat()
         log = _get_day_log(state, sel_str)
+        routines = _get_routines(state)
 
         n1, n2, n3, n4, n5 = st.columns([1, 1, 1, 1.8, 3.2])
         if n1.button("◀ 어제", key="h_prev", use_container_width=True):
@@ -328,16 +450,16 @@ def render():
             m1.metric("종합 건강 점수", f"{ev['total']}점", f"{ev['grade']} 등급")
             m2.metric("😴 수면 (30)", f"{ev['sleepScore']}점", ev["sleepNote"])
             m3.metric("🥗 식단·단식 (35)", f"{ev['dietScore']}점", ev["dietNote"])
-            m4.metric("🏃 운동 (15)", f"{ev['exScore']}점", ev["exNote"])
-            m5.metric("🚬 시가 (20)", f"{ev['cigarScore']}점", ev["cigarNote"])
+            m4.metric("🏃 운동 루틴 (15)", f"{ev['exScore']}점", ev["exNote"])
+            m5.metric("🚬 시가·릴로 (20)", f"{ev['cigarScore']}점", ev["cigarNote"])
             for t in ev["tips"]:
                 st.caption(t)
 
         col_l, col_r = st.columns(2)
 
-        # 좌측: 수면 + 시가 + 운동
+        # 좌측: 수면 + 시가/시가릴로 구분 + 목적별 운동 체크리스트
         with col_l:
-            # 수면
+            # 1) 수면
             with st.container(border=True):
                 st.markdown("**😴 수면 기록**")
                 for idx, s in enumerate(log["sleeps"]):
@@ -359,41 +481,138 @@ def render():
                         _save_state(state, "수면 기록을 저장했습니다.")
                         st.rerun()
 
-            # 시가 카운터
+            # 2) 시가 vs 시가릴로 2종 구분 카운터
             with st.container(border=True):
                 cigars = int(log.get("cigars", 0) or 0)
-                cc1, cc2, cc3 = st.columns([3.5, 1, 1])
-                cc1.markdown(f"**🚬 오늘 시가 개비수:** `{cigars}개비`")
-                if cc2.button("➖", key=f"cig_m_{sel_str}", use_container_width=True):
-                    log["cigars"] = max(0, cigars - 1)
-                    _save_state(state, f"시가 {log['cigars']}개비로 저장했습니다.")
-                    st.rerun()
-                if cc3.button("➕", key=f"cig_p_{sel_str}", use_container_width=True):
-                    log["cigars"] = cigars + 1
-                    _save_state(state, f"시가 {log['cigars']}개비로 저장했습니다.")
+                cigarillos = int(log.get("cigarillos", 0) or 0)
+                load_val = cigars * 1.0 + cigarillos * 0.4
+                status_badge = "✨ 휴연 중" if load_val == 0 else f"환산부담 {load_val:.1f} (시가×1 · 릴로×0.4)"
+                st.markdown(f"**🚬 시가 · 시가릴로 기록** &nbsp; `{status_badge}`")
+
+                sc_a, sc_b = st.columns(2)
+                with sc_a:
+                    st.caption("🚬 시가 (Cigar)")
+                    ca1, ca2, ca3 = st.columns([1, 1.3, 1])
+                    if ca1.button("➖", key=f"cig_m_{sel_str}", use_container_width=True):
+                        log["cigars"] = max(0, cigars - 1)
+                        _save_state(state, f"시가 {log['cigars']}개비로 저장했습니다.")
+                        st.rerun()
+                    ca2.markdown(f"<div style='text-align:center;font-weight:700;padding-top:6px'>{cigars}개비</div>", unsafe_allow_html=True)
+                    if ca3.button("➕", key=f"cig_p_{sel_str}", use_container_width=True):
+                        log["cigars"] = cigars + 1
+                        _save_state(state, f"시가 {log['cigars']}개비로 저장했습니다.")
+                        st.rerun()
+
+                with sc_b:
+                    st.caption("🍂 시가릴로 (Cigarillo)")
+                    cb1, cb2, cb3 = st.columns([1, 1.3, 1])
+                    if cb1.button("➖", key=f"cgr_m_{sel_str}", use_container_width=True):
+                        log["cigarillos"] = max(0, cigarillos - 1)
+                        _save_state(state, f"시가릴로 {log['cigarillos']}개비로 저장했습니다.")
+                        st.rerun()
+                    cb2.markdown(f"<div style='text-align:center;font-weight:700;padding-top:6px'>{cigarillos}개비</div>", unsafe_allow_html=True)
+                    if cb3.button("➕", key=f"cgr_p_{sel_str}", use_container_width=True):
+                        log["cigarillos"] = cigarillos + 1
+                        _save_state(state, f"시가릴로 {log['cigarillos']}개비로 저장했습니다.")
+                        st.rerun()
+
+                cm1, cm2 = st.columns([4.2, 1.2])
+                cm_in = cm1.text_input(
+                    "시가 메모",
+                    value=log.get("cigarMemo", ""),
+                    placeholder="예: 다비도프 처칠 1 / 시가릴로 틴 1",
+                    label_visibility="collapsed",
+                    key=f"cigmemo_{sel_str}",
+                )
+                if cm2.button("메모저장", key=f"save_cm_{sel_str}", use_container_width=True):
+                    log["cigarMemo"] = cm_in.strip()
+                    _save_state(state, "시가 메모를 저장했습니다.")
                     st.rerun()
 
-            # 운동 기록 (팔벌려뛰기, 맨몸스쿼트, 버피 등)
+            # 3) 목적별 운동 체크리스트 (체중감량 · 항산화 · 성기능개선)
             with st.container(border=True):
-                st.markdown("**🏃 홈트·운동 기록**")
-                for idx, ex in enumerate(log["exercises"]):
-                    ec1, ec2 = st.columns([5, 1])
-                    note_txt = f" ({ex['note']})" if ex.get("note") else ""
-                    ec1.write(f"• **{ex.get('type', '운동')}** — `{ex.get('minutes', 0)}분`{note_txt}")
-                    if ec2.button("삭제", key=f"del_ex_{sel_str}_{idx}", use_container_width=True):
-                        log["exercises"].pop(idx)
-                        _save_state(state, "운동 기록을 삭제했습니다.")
-                        st.rerun()
+                ex_s = _exercise_stats(state, sel_str)
+                checks = log["exerciseChecks"]
 
-                with st.form(f"add_ex_{sel_str}", clear_on_submit=True):
-                    c1, c2, c3 = st.columns([2.2, 1.3, 2.5])
-                    ex_t = c1.selectbox("종목", EXERCISE_TYPES)
-                    ex_m = c2.number_input("시간(분)", 1, 240, 15)
-                    ex_n = c3.text_input("세트/메모", placeholder="예: 피티 50 + 스쿼트 50 + 버피 20")
-                    if st.form_submit_button("운동 추가", use_container_width=True):
-                        log["exercises"].append({"type": ex_t, "minutes": int(ex_m), "note": ex_n.strip()})
-                        _save_state(state, "운동 기록을 저장했습니다.")
-                        st.rerun()
+                eh1, eh2 = st.columns([3.8, 1.8])
+                eh1.markdown(f"**🏃 오늘의 맞춤 운동 체크리스트 ({ex_s['done']}/{ex_s['total']} 완료)**")
+                hide_done = eh2.checkbox("완료 숨기기", value=True, key=f"hide_ex_{sel_str}")
+
+                # 목적별 달성 현황 배지
+                gh = ex_s["goalHits"]
+                st.caption(
+                    f"🔥 체중감량 `{gh['체중감량'][0]}/{gh['체중감량'][1]}` · "
+                    f"🛡️ 항산화 `{gh['항산화'][0]}/{gh['항산화'][1]}` · "
+                    f"⚡ 성기능개선 `{gh['성기능개선'][0]}/{gh['성기능개선'][1]}`"
+                )
+                st.progress(min(1.0, ex_s["done"] / max(1, ex_s["total"])))
+
+                todo_list = [r for r in routines if not checks.get(r["id"])]
+                done_list = [r for r in routines if checks.get(r["id"])]
+
+                changed_ex = False
+                if not todo_list:
+                    st.success("🎉 오늘 예정된 운동 루틴을 모두 완료했습니다!")
+                else:
+                    for r in todo_list:
+                        tag_str = " · ".join(r.get("tags") or [])
+                        lbl = f"**{r['name']}** — {r.get('target', '')}  `{tag_str}`"
+                        nv = st.checkbox(lbl, value=False, key=f"exchk_{sel_str}_{r['id']}")
+                        if nv:
+                            checks[r["id"]] = True
+                            changed_ex = True
+
+                if done_list:
+                    if hide_done:
+                        with st.expander(f"✅ 완료하여 지운 운동 ({len(done_list)}개 · 취소하려면 펼치기)", expanded=False):
+                            for r in done_list:
+                                tag_str = " · ".join(r.get("tags") or [])
+                                lbl = f"~~{r['name']} ({r.get('target', '')})~~  `{tag_str}`"
+                                nv = st.checkbox(lbl, value=True, key=f"exdone_{sel_str}_{r['id']}")
+                                if not nv:
+                                    checks[r["id"]] = False
+                                    changed_ex = True
+                    else:
+                        st.divider()
+                        for r in done_list:
+                            tag_str = " · ".join(r.get("tags") or [])
+                            lbl = f"~~{r['name']} ({r.get('target', '')})~~ ✅ `{tag_str}`"
+                            nv = st.checkbox(lbl, value=True, key=f"exdone_v_{sel_str}_{r['id']}")
+                            if not nv:
+                                checks[r["id"]] = False
+                                changed_ex = True
+
+                if changed_ex:
+                    _save_state(state, "운동 완료 체크가 구글 시트에 저장되었습니다.")
+                    st.rerun()
+
+                # 루틴 커스터마이징
+                with st.expander("⚙️ 운동 루틴 항목 편집 (추가 · 삭제)", expanded=False):
+                    for idx, r in enumerate(routines):
+                        rc1, rc2 = st.columns([5, 1])
+                        rc1.write(f"• **{r['name']}** ({r.get('target', '')}) — {', '.join(r.get('tags', []))}")
+                        if rc2.button("삭제", key=f"del_rt_{r['id']}_{idx}", use_container_width=True):
+                            state["exerciseRoutines"].pop(idx)
+                            _save_state(state, "운동 루틴 항목을 삭제했습니다.")
+                            st.rerun()
+
+                    with st.form("add_routine_item_form", clear_on_submit=True):
+                        rn = st.text_input("운동명", placeholder="예: 플랭크 / 런지")
+                        c1, c2 = st.columns([2.5, 1.2])
+                        rt = c1.text_input("목표 횟수·시간", placeholder="예: 1분 × 3세트")
+                        rm = c2.number_input("예상(분)", 1, 120, 5)
+                        rtags = st.multiselect("목적 태그", GOAL_TAGS, default=["체중감량"])
+                        if st.form_submit_button("루틴 항목 추가", use_container_width=True):
+                            if rn.strip():
+                                state["exerciseRoutines"].append({
+                                    "id": f"rt_{int(time.time()*1000)}",
+                                    "name": rn.strip(),
+                                    "target": rt.strip(),
+                                    "tags": rtags or ["체중감량"],
+                                    "minutes": int(rm),
+                                })
+                                _save_state(state, "새 운동 루틴 항목을 추가했습니다.")
+                                st.rerun()
 
         # 우측: 식단 & 16:8 간헐적 단식 + 메모
         with col_r:
@@ -406,7 +625,6 @@ def render():
                         f"식사창: **{_fmt_hm(f_stat['eatingWindowMin'])}** · 다음 식사 가능: **{f_stat['nextFastEnd']}**"
                     )
 
-                # 원클릭 자주 먹는 식단 칩
                 q_cols = st.columns(2)
                 for q_idx, (q_lbl, q_menu) in enumerate(QUICK_MEALS):
                     if q_cols[q_idx % 2].button(q_lbl, key=f"qm_{sel_str}_{q_idx}", use_container_width=True):
@@ -464,14 +682,16 @@ def render():
         for ds in dates_14:
             ev = _evaluate_day(state, ds)
             ss = _sleep_stats(state, ds)
+            ex_s = _exercise_stats(state, ds)
             l = _get_day_log(state, ds)
             rows.append({
                 "날짜": ds[5:],
                 "종합점수": ev["total"],
                 "등급": ev["grade"],
                 "수면(시간)": round(ss["totalMin"] / 60, 1),
-                "시가(개비)": int(l.get("cigars", 0) or 0),
-                "운동(분)": _exercise_min(state, ds),
+                "시가": int(l.get("cigars", 0) or 0),
+                "시가릴로": int(l.get("cigarillos", 0) or 0),
+                "운동완료": f"{ex_s['done']}/{ex_s['total']}",
             })
         df = pd.DataFrame(rows)
         st.markdown("#### 📈 최근 14일 종합 건강 점수 추이")
