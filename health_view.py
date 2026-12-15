@@ -10,15 +10,17 @@ KST = timezone(timedelta(hours=9))
 DAY_KO = ["월", "화", "수", "목", "금", "토", "일"]
 
 QUICK_MEALS = [
-    ("🥩 호주산 알목심 + 채소", "호주산 알목심 + 잎채소"),
-    ("🍝 데체코 통밀 파스타", "데체코 통밀 파스타 (홈메이드 소스)"),
-    ("🥪 서브웨이 위트(속파기)", "서브웨이 위트빵 속파기 + 야채추가 + 레드와인식초·후추"),
-    ("🍗 닭가슴살·치킨텐더 샐러드", "치킨텐더 샐러드"),
-    ("☕ 아메리카노 (단식유지)", "블랙 아메리카노"),
+    ("🥩 호주산 알목심 + 채소", "호주산 알목심 + 잎채소", "clean"),
+    ("🦆 오리·듀록 구이 + 채소", "오리·듀록 살코기 + 채소", "clean"),
+    ("🍝 데체코 통밀 파스타", "데체코 통밀 파스타 (홈메이드 소스)", "clean"),
+    ("🥪 서브웨이 위트(속파기)", "서브웨이 위트빵 속파기 + 야채추가 + 레드와인식초·후추", "clean"),
+    ("🫐 블루베리·샐러드 (항산화)", "냉동 블루베리 + 치킨텐더 샐러드", "clean"),
+    ("☕ 아메리카노 (단식유지)", "블랙 아메리카노", "fasting"),
 ]
 
 GOAL_TAGS = ["체중감량", "항산화", "성기능개선"]
 
+# 100% 집에서 하기 편한 홈트 루틴 (유산소 외출 제외, 플랭크 코어 추가)
 DEFAULT_ROUTINES = [
     {
         "id": "rt_jj",
@@ -42,6 +44,13 @@ DEFAULT_ROUTINES = [
         "minutes": 6,
     },
     {
+        "id": "rt_plk",
+        "name": "플랭크 (코어 버티기)",
+        "target": "60초 × 3세트",
+        "tags": ["체중감량", "성기능개선"],
+        "minutes": 5,
+    },
+    {
         "id": "rt_kg",
         "name": "케겔 운동 (골반저근)",
         "target": "10초 유지 × 15회",
@@ -50,19 +59,31 @@ DEFAULT_ROUTINES = [
     },
     {
         "id": "rt_br",
-        "name": "글루트 브릿지 (힙 쓰러스트)",
+        "name": "글루트 브릿지 (힙·코어)",
         "target": "20회 × 2세트",
         "tags": ["성기능개선", "체중감량"],
         "minutes": 5,
     },
-    {
-        "id": "rt_wk",
-        "name": "식후 빠르게 걷기 (유산소)",
-        "target": "15~20분",
-        "tags": ["항산화", "체중감량"],
-        "minutes": 15,
-    },
 ]
+
+# 자동 음식 품질 판정 키워드
+CLEAN_FOOD_RE = re.compile(
+    r"알목심|후지|목심|그레스|소고기|듀록|오리|닭가슴살|닭|치킨텐더|계란|달걀|두부|연어|고등어|생선|회|"
+    r"샐러드|현미|잡곡|통밀|데체코|채소|잎채소|야채|브로콜리|토마토|올리브|아보카도|"
+    r"속\s*파기|위트|당면\s*제외|반공기|국물\s*반|배추김치|식초|블루베리|베리|견과|아몬드|호두|소량"
+)
+WARN_FOOD_RE = re.compile(
+    r"라면|짜파게티|짜장|짬뽕|떡볶이|튀김|돈까스|피자|햄버거|버거|후라이드|양념치킨|치맥|"
+    r"내장|곱창|막창|대창|순대|야식|과자|빵|케이크|도넛|디저트|아이스크림|초콜릿|"
+    r"콜라|사이다|탄산|주스|밀크티|믹스커피|설탕|맥주|소주|하이볼|위스키|와인|음주|술"
+)
+
+QUALITY_OPTIONS = {
+    "auto": "🤖 자동 판정",
+    "clean": "🟢 클린·고단백·항산화 (+가점)",
+    "normal": "🟡 일반식 (집밥·무난)",
+    "warn": "🔴 주의 (고당류·튀김·음주·야식 -감점)",
+}
 
 
 def _now_kst() -> datetime:
@@ -126,6 +147,22 @@ def _get_routines(state: dict) -> list[dict]:
     if not isinstance(routines, list) or len(routines) == 0:
         routines = _clone_default_routines()
         state["exerciseRoutines"] = routines
+        return routines
+
+    # 기존 '식후 빠르게 걷기 (유산소)'(rt_wk)가 그대로 남아 있다면 홈트 코어(플랭크)로 자동 교체
+    replaced = False
+    for i, r in enumerate(routines):
+        if r.get("id") == "rt_wk":
+            routines[i] = {
+                "id": "rt_plk",
+                "name": "플랭크 (코어 버티기)",
+                "target": "60초 × 3세트",
+                "tags": ["체중감량", "성기능개선"],
+                "minutes": 5,
+            }
+            replaced = True
+    if replaced:
+        state["exerciseRoutines"] = routines
     return routines
 
 
@@ -153,6 +190,27 @@ def _get_day_log(state: dict, d_str: str) -> dict:
     log.setdefault("exercises", [])
     log.setdefault("memo", "")
     return log
+
+
+def _classify_meal(meal: dict) -> tuple[str, str]:
+    """식사 1건의 품질 등급('fasting' | 'clean' | 'normal' | 'warn')과 판정 근거 반환"""
+    if meal.get("isFastingKeep"):
+        return "fasting", "단식유지"
+
+    q = meal.get("quality", "auto")
+    if q in ("clean", "normal", "warn"):
+        lbl_map = {"clean": "수동·클린", "normal": "수동·일반", "warn": "수동·주의"}
+        return q, lbl_map[q]
+
+    text = f"{meal.get('menu', '')} {meal.get('note', '')}"
+    warn_matches = WARN_FOOD_RE.findall(text)
+    clean_matches = CLEAN_FOOD_RE.findall(text)
+
+    if warn_matches:
+        return "warn", f"주의감지({warn_matches[0]})"
+    if clean_matches:
+        return "clean", f"클린감지({clean_matches[0]})"
+    return "normal", "일반식"
 
 
 def _sleep_stats(state: dict, d_str: str) -> dict:
@@ -254,37 +312,59 @@ def _evaluate_day(state: dict, d_str: str) -> dict:
         sleep_score = 15
         sleep_note = f"{_fmt_hm(s_stat['totalMin'])} 부족"
 
-    # 2) 식단·단식 (35점)
-    all_text = " ".join(f"{m.get('menu', '')} {m.get('note', '')}" for m in caloric)
-    good_hits = len(re.findall(r"알목심|목심|닭|치킨텐더|샐러드|현미|채소|잎채소|속\s*파기|당면\s*제외|반공기|국물\s*반|배추김치|식초|블루베리|소량|통밀", all_text))
-    warn_hits = len(re.findall(r"라면|내장|곱창|막창|맥주|소주|음주|야식|과자", all_text))
+    # 2) 식단·단식 (35점 = 단식/시간창 15점 + 음식 품질 20점)
+    clean_cnt = 0
+    normal_cnt = 0
+    warn_cnt = 0
+    for m in caloric:
+        grade_m, _ = _classify_meal(m)
+        if grade_m == "clean":
+            clean_cnt += 1
+        elif grade_m == "warn":
+            warn_cnt += 1
+        else:
+            normal_cnt += 1
+
     late_meal = any(_time_to_min(m.get("time", "12:00")) >= 22 * 60 for m in caloric)
 
     if not caloric:
-        diet_score = 28 if is_today else 18
+        diet_score = 25 if is_today else 16
         diet_note = "식사 기록 대기"
+        diet_breakdown = "아직 기록된 식사가 없습니다."
     else:
-        base = 28 + min(5, good_hits * 1.2) - warn_hits * 5 - (5 if late_meal else 0)
+        # (A) 단식·시간창 점수 (최대 15점)
+        fast_pts = 10
         if within_8h:
-            base += 3
+            fast_pts += 3
+        elif f_stat["eatingWindowMin"] is not None and f_stat["eatingWindowMin"] > 600:
+            fast_pts -= 3
         if f_stat["fastingMin"] is not None and f_stat["fastingMin"] >= 960:
-            base += 2
-        diet_score = max(10, min(35, round(base)))
-        if within_8h:
-            diet_note = f"식사창 {_fmt_hm(f_stat['eatingWindowMin'])} (16:8 달성 ✓)"
-        elif f_stat["fastingMin"]:
-            diet_note = f"공복 {_fmt_hm(f_stat['fastingMin'])}"
-        else:
-            diet_note = f"식사 {len(caloric)}건"
+            fast_pts += 2
+        if late_meal:
+            fast_pts -= 4
+        fast_pts = max(2, min(15, fast_pts))
+
+        # (B) 음식 품질 점수 (최대 20점: 기본 14 + 클린 끼니당 +3 / 주의 끼니당 -5)
+        food_pts = 14 + min(6, clean_cnt * 3) - (warn_cnt * 5)
+        food_pts = max(2, min(20, food_pts))
+
+        diet_score = max(6, min(35, fast_pts + food_pts))
+        diet_note = f"단식 {fast_pts}/15 · 음식 {food_pts}/20"
+        diet_breakdown = (
+            f"단식·시간창 **{fast_pts}/15점** "
+            f"({'16:8 달성' if within_8h else ('22시 이후 야식 감점' if late_meal else '일반 리듬')}) + "
+            f"음식 품질 **{food_pts}/20점** "
+            f"(🟢클린 {clean_cnt} · 🟡일반 {normal_cnt} · 🔴주의 {warn_cnt})"
+        )
 
     # 3) 운동·루틴 체크 (15점)
     done_c = ex_stat["done"]
     tot_c = max(1, ex_stat["total"])
     ratio = done_c / tot_c
-    if done_c >= 4 or ratio >= 0.75 or ex_stat["minutes"] >= 30:
+    if done_c >= 4 or ratio >= 0.75 or ex_stat["minutes"] >= 25:
         ex_score = 15
         ex_note = f"{done_c}/{tot_c} 완료 ✓ ({ex_stat['minutes']}분)"
-    elif done_c >= 2 or ratio >= 0.4 or ex_stat["minutes"] >= 15:
+    elif done_c >= 2 or ratio >= 0.4 or ex_stat["minutes"] >= 12:
         ex_score = 12
         ex_note = f"{done_c}/{tot_c} 완료 ({ex_stat['minutes']}분)"
     elif done_c >= 1 or ex_stat["minutes"] >= 5:
@@ -321,10 +401,12 @@ def _evaluate_day(state: dict, d_str: str) -> dict:
     tips = []
     if within_8h and f_stat["nextFastEnd"]:
         tips.append(f"⏱️ 16:8 단식 유지 — 다음 첫 식사 가능 시각은 **{f_stat['nextFastEnd']}**입니다.")
+    if warn_cnt > 0:
+        tips.append(f"🥗 주의 식사({warn_cnt}건)가 반영되었습니다. 다음 끼니는 단백질·채소 위주로 밸런스를 맞춰 보세요.")
     if s_stat["count"] > 0 and s_stat["totalMin"] < 420:
         tips.append("😴 수면 7시간 미만입니다. 낮잠 20~30분 또는 취침 시각 앞당기기를 권장합니다.")
     if done_c < 3:
-        tips.append("🏃 체중감량·항산화·성기능개선 루틴을 체크하며 최소 3가지 이상 완료해 보세요.")
+        tips.append("🏃 집에서 하는 홈트(피티·스쿼트·버피·플랭크·케겔·브릿지) 중 최소 3가지 이상 체크해 보세요.")
     if cigar_load > 1.2:
         tips.append("🚬 오늘 흡연량이 기준을 넘겼습니다. 수분 섭취와 항산화 식단(블루베리·잎채소)을 챙겨 주세요.")
     if not tips:
@@ -337,6 +419,7 @@ def _evaluate_day(state: dict, d_str: str) -> dict:
         "sleepNote": sleep_note,
         "dietScore": diet_score,
         "dietNote": diet_note,
+        "dietBreakdown": diet_breakdown,
         "exScore": ex_score,
         "exNote": ex_note,
         "cigarScore": cigar_score,
@@ -407,7 +490,7 @@ def render():
 
     h1, h2 = st.columns([6, 1.5])
     with h1:
-        st.subheader("🏥 일간 건강 & 16:8 단식·운동 트래커")
+        st.subheader("🏥 일간 건강 & 16:8 단식·홈트 트래커")
     with h2:
         if st.button("🔄 시트 새로고침", key="health_refresh", use_container_width=True):
             _load_state(force=True)
@@ -450,14 +533,15 @@ def render():
             m1.metric("종합 건강 점수", f"{ev['total']}점", f"{ev['grade']} 등급")
             m2.metric("😴 수면 (30)", f"{ev['sleepScore']}점", ev["sleepNote"])
             m3.metric("🥗 식단·단식 (35)", f"{ev['dietScore']}점", ev["dietNote"])
-            m4.metric("🏃 운동 루틴 (15)", f"{ev['exScore']}점", ev["exNote"])
+            m4.metric("🏃 홈트 루틴 (15)", f"{ev['exScore']}점", ev["exNote"])
             m5.metric("🚬 시가·릴로 (20)", f"{ev['cigarScore']}점", ev["cigarNote"])
+            st.caption(f"🔎 식단 점수 내역: {ev['dietBreakdown']}")
             for t in ev["tips"]:
                 st.caption(t)
 
         col_l, col_r = st.columns(2)
 
-        # 좌측: 수면 + 시가/시가릴로 구분 + 목적별 운동 체크리스트
+        # 좌측: 수면 + 시가/시가릴로 구분 + 홈트 체크리스트
         with col_l:
             # 1) 수면
             with st.container(border=True):
@@ -529,16 +613,15 @@ def render():
                     _save_state(state, "시가 메모를 저장했습니다.")
                     st.rerun()
 
-            # 3) 목적별 운동 체크리스트 (체중감량 · 항산화 · 성기능개선)
+            # 3) 홈트 전용 체크리스트 (유산소 제외 · 플랭크 코어 포함)
             with st.container(border=True):
                 ex_s = _exercise_stats(state, sel_str)
                 checks = log["exerciseChecks"]
 
                 eh1, eh2 = st.columns([3.8, 1.8])
-                eh1.markdown(f"**🏃 오늘의 맞춤 운동 체크리스트 ({ex_s['done']}/{ex_s['total']} 완료)**")
+                eh1.markdown(f"**🏠 홈트 운동 체크리스트 ({ex_s['done']}/{ex_s['total']} 완료)**")
                 hide_done = eh2.checkbox("완료 숨기기", value=True, key=f"hide_ex_{sel_str}")
 
-                # 목적별 달성 현황 배지
                 gh = ex_s["goalHits"]
                 st.caption(
                     f"🔥 체중감량 `{gh['체중감량'][0]}/{gh['체중감량'][1]}` · "
@@ -552,7 +635,7 @@ def render():
 
                 changed_ex = False
                 if not todo_list:
-                    st.success("🎉 오늘 예정된 운동 루틴을 모두 완료했습니다!")
+                    st.success("🎉 오늘 홈트 루틴을 모두 완료했습니다!")
                 else:
                     for r in todo_list:
                         tag_str = " · ".join(r.get("tags") or [])
@@ -586,8 +669,7 @@ def render():
                     _save_state(state, "운동 완료 체크가 구글 시트에 저장되었습니다.")
                     st.rerun()
 
-                # 루틴 커스터마이징
-                with st.expander("⚙️ 운동 루틴 항목 편집 (추가 · 삭제)", expanded=False):
+                with st.expander("⚙️ 홈트 루틴 편집 (추가 · 삭제 · 기본값 복원)", expanded=False):
                     for idx, r in enumerate(routines):
                         rc1, rc2 = st.columns([5, 1])
                         rc1.write(f"• **{r['name']}** ({r.get('target', '')}) — {', '.join(r.get('tags', []))}")
@@ -597,9 +679,9 @@ def render():
                             st.rerun()
 
                     with st.form("add_routine_item_form", clear_on_submit=True):
-                        rn = st.text_input("운동명", placeholder="예: 플랭크 / 런지")
+                        rn = st.text_input("운동명", placeholder="예: 데드버그 / 레그레이즈 / 팔굽혀펴기")
                         c1, c2 = st.columns([2.5, 1.2])
-                        rt = c1.text_input("목표 횟수·시간", placeholder="예: 1분 × 3세트")
+                        rt = c1.text_input("목표 횟수·시간", placeholder="예: 15회 × 3세트")
                         rm = c2.number_input("예상(분)", 1, 120, 5)
                         rtags = st.multiselect("목적 태그", GOAL_TAGS, default=["체중감량"])
                         if st.form_submit_button("루틴 항목 추가", use_container_width=True):
@@ -614,10 +696,15 @@ def render():
                                 _save_state(state, "새 운동 루틴 항목을 추가했습니다.")
                                 st.rerun()
 
-        # 우측: 식단 & 16:8 간헐적 단식 + 메모
+                    if st.button("🔄 기본 홈트 6종으로 초기화", key="reset_default_routines", use_container_width=True):
+                        state["exerciseRoutines"] = _clone_default_routines()
+                        _save_state(state, "기본 홈트 6종으로 초기화했습니다.")
+                        st.rerun()
+
+        # 우측: 식단(음식 품질 자동+수동 판정) & 16:8 간헐적 단식 + 메모
         with col_r:
             with st.container(border=True):
-                st.markdown("**🥗 식단 & 16:8 간헐적 단식**")
+                st.markdown("**🥗 식단 (음식 품질 자동반영) & 16:8 단식**")
                 f_stat = _fasting_stats(state, sel_str)
                 if f_stat["firstMeal"]:
                     st.caption(
@@ -626,14 +713,15 @@ def render():
                     )
 
                 q_cols = st.columns(2)
-                for q_idx, (q_lbl, q_menu) in enumerate(QUICK_MEALS):
+                for q_idx, (q_lbl, q_menu, q_qual) in enumerate(QUICK_MEALS):
                     if q_cols[q_idx % 2].button(q_lbl, key=f"qm_{sel_str}_{q_idx}", use_container_width=True):
                         now_hhmm = _now_kst().strftime("%H:%M")
-                        is_fast = ("아메리카노" in q_menu)
+                        is_fast = (q_qual == "fasting")
                         log["meals"].append({
                             "time": now_hhmm,
                             "menu": q_menu,
                             "isFastingKeep": is_fast,
+                            "quality": "auto" if is_fast else q_qual,
                             "note": "",
                         })
                         _save_state(state, f"'{q_menu}' 식단 기록을 저장했습니다.")
@@ -641,10 +729,11 @@ def render():
 
                 st.divider()
                 sorted_meals = sorted(enumerate(log["meals"]), key=lambda x: _time_to_min(x[1].get("time", "00:00")))
+                badge_icon = {"fasting": "☕", "clean": "🟢", "normal": "🟡", "warn": "🔴"}
                 for orig_idx, m in sorted_meals:
+                    g_code, g_reason = _classify_meal(m)
                     mc1, mc2 = st.columns([5, 1])
-                    tag = " `[단식유지]`" if m.get("isFastingKeep") else ""
-                    mc1.write(f"• **{m.get('time')}** — {m.get('menu')}{tag}")
+                    mc1.write(f"• **{m.get('time')}** {badge_icon.get(g_code, '🟡')} {m.get('menu')}  `{g_reason}`")
                     if mc2.button("삭제", key=f"del_meal_{sel_str}_{orig_idx}", use_container_width=True):
                         log["meals"].pop(orig_idx)
                         _save_state(state, "식사 기록을 삭제했습니다.")
@@ -653,14 +742,21 @@ def render():
                 with st.form(f"add_meal_{sel_str}", clear_on_submit=True):
                     c1, c2 = st.columns([1.3, 3.7])
                     m_time = c1.text_input("시각", value=_now_kst().strftime("%H:%M"))
-                    m_menu = c2.text_input("메뉴 입력", placeholder="예: 호주산 알목심 200g + 채소")
-                    m_fast = st.checkbox("단식 유지 음료(블랙커피·물 등 열량 0)", value=False)
+                    m_menu = c2.text_input("메뉴 입력", placeholder="예: 호주산 알목심 200g / 엄마집 된장찌개 / 라면")
+                    c3, c4 = st.columns([2.6, 2.4])
+                    m_qual = c3.selectbox(
+                        "음식 품질 판정",
+                        list(QUALITY_OPTIONS.keys()),
+                        format_func=lambda k: QUALITY_OPTIONS[k],
+                    )
+                    m_fast = c4.checkbox("단식 유지 (블랙커피·물 등 0kcal)", value=False)
                     if st.form_submit_button("식사 추가", type="primary", use_container_width=True):
                         if m_menu.strip():
                             log["meals"].append({
                                 "time": m_time.strip(),
                                 "menu": m_menu.strip(),
                                 "isFastingKeep": bool(m_fast),
+                                "quality": m_qual,
                                 "note": "",
                             })
                             _save_state(state, "식사 기록을 저장했습니다.")
@@ -691,7 +787,7 @@ def render():
                 "수면(시간)": round(ss["totalMin"] / 60, 1),
                 "시가": int(l.get("cigars", 0) or 0),
                 "시가릴로": int(l.get("cigarillos", 0) or 0),
-                "운동완료": f"{ex_s['done']}/{ex_s['total']}",
+                "홈트완료": f"{ex_s['done']}/{ex_s['total']}",
             })
         df = pd.DataFrame(rows)
         st.markdown("#### 📈 최근 14일 종합 건강 점수 추이")
