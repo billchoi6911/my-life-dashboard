@@ -8,9 +8,30 @@ import sheet_api
 KST = timezone(timedelta(hours=9))
 GRADE_RATES = {"A": 0.85, "B": 0.75, "C": 0.65}
 
+TOP_ACCT_LABELS = {
+    "samsung_overseas_ria": "삼성 종합해외 + RIA",
+    "isa": "중개형 ISA",
+    "samsung_domestic": "삼성 종합국내",
+    "kiwoom_overseas": "키움 해외 (직투)",
+}
+
 
 def _today_str() -> str:
     return datetime.now(KST).strftime("%Y-%m-%d")
+
+
+def _fmt_krw(val: float | int) -> str:
+    n = int(round(float(val or 0)))
+    return f"-₩{abs(n):,}" if n < 0 else f"₩{n:,}"
+
+
+def _fmt_sign_krw(val: float | int) -> str:
+    n = int(round(float(val or 0)))
+    if n > 0:
+        return f"+₩{n:,}"
+    if n < 0:
+        return f"-₩{abs(n):,}"
+    return "₩0"
 
 
 def _calc_assessed(list_price: int, grade: str) -> int:
@@ -18,35 +39,92 @@ def _calc_assessed(list_price: int, grade: str) -> int:
     return int(round(int(list_price or 0) * rate))
 
 
-def _default_overview() -> dict:
+def _default_asset_full() -> dict:
     return {
-        "accounts": [
-            {"구분": "유안타 CFD + 수시형RP(USD)", "평가금액": 0, "비고": "SOX 70% + QQQ 30% · 목표 MR 110%"},
-            {"구분": "중개형 ISA (버크셔·채권)", "평가금액": 0, "비고": "RISE 버크셔TOP10 · SOL 중단기회사채 · KODEX 미국10년국채(H)"},
-            {"구분": "연금저축 · IRP (수혈불가)", "평가금액": 0, "비고": "노후 자산 분리 관리"},
-            {"구분": "브라질 국채 · 발행어음 · 예적금", "평가금액": 0, "비고": "노란우산 · 청년미래적금 · 교보/SBI"},
-        ],
-        "strategyNote": (
-            "• 듀얼 엔진: SOX 70% + QQQ 30% (통합 목표 MR 110%)\n"
-            "• 유안타 위탁 수시형RP(USD) 평일 15:00 마감 준수\n"
-            "• MTS 미사용, 텔레그램 알람 수신 후 HTS 실행"
-        ),
+        "version": 2,
+        "academy": {
+            "yearly": [],
+            "monthly2026": [],
+            "utilities": [],
+        },
+        "cigar": {
+            "totalRev": 0,
+            "ytdRev": 0,
+            "totalPur": 0,
+            "ytdPur": 0,
+            "invTotalVal": 0,
+            "invKinds": 0,
+            "invUnits": 0,
+            "months": [],
+            "revSeries": [],
+            "purSeries": [],
+            "cumSeries": [],
+            "monthly2026": [],
+            "brands": [],
+            "topInv": [],
+        },
+        "invest": {
+            "accounts": [],
+            "annual": [],
+            "monthly2026": [],
+            "topStocks": {},
+            "cfdMonthlyUsd": [],
+            "cfdSymbols": [],
+            "holdings": [],
+            "transfers": [],
+            "kiwoomCf": [],
+            "strategyNote": "",
+        },
         "updatedAt": 0,
     }
 
 
 def _default_cards() -> list[dict]:
     return [
-        {"id": "wowri", "name": "우리 WOWRI", "goal": 600000, "noMin": False, "amount": 0, "route": "통신·건보·연금·가스"},
-        {"id": "seosan", "name": "우체국 서산사랑 체크", "goal": 300000, "noMin": False, "amount": 0, "route": "서산 지역 실사용"},
-        {"id": "mrlife", "name": "신한 Mr.Life (사업자)", "goal": 500000, "noMin": False, "amount": 0, "route": "학원 전기료·공과금"},
-        {"id": "onoff", "name": "BC 바로 On&Off", "goal": 600000, "noMin": False, "amount": 0, "route": "외식·국세"},
-        {"id": "mgs", "name": "하나 MG+S", "goal": 1000000, "noMin": False, "amount": 0, "route": "매쓰플랫·기타"},
-        {"id": "rpm", "name": "신한 RPM+ Platinum#", "goal": 1000000, "noMin": False, "amount": 0, "route": "주유·상품권"},
-        {"id": "hipoint", "name": "신한 Hi-Point (개인)", "goal": 1500000, "noMin": False, "amount": 0, "route": "아파트 관리비·개인생활비"},
-        {"id": "lotte", "name": "롯데 LG헬로비전", "goal": 1000000, "noMin": False, "amount": 0, "route": "생활 결제"},
-        {"id": "goat", "name": "BC 바로 GOAT", "goal": 1000000, "noMin": True, "amount": 0, "route": "무실적 · 100만원 한도 적립"},
+        {"id": "wowri", "name": "우리 WOWRI", "goal": 600000, "noMin": False, "amount": 0, "cur": 0, "est": 0, "full": 600000, "route": "통신·건보·연금·가스"},
+        {"id": "seosan", "name": "우체국 서산사랑 체크", "goal": 300000, "noMin": False, "amount": 0, "cur": 0, "est": 0, "full": 300000, "route": "서산 지역 실사용"},
+        {"id": "mrlife", "name": "신한 Mr.Life (사업자)", "goal": 500000, "noMin": False, "amount": 0, "cur": 0, "est": 0, "full": 500000, "route": "학원 전기료·공과금"},
+        {"id": "onoff", "name": "BC 바로 On&Off", "goal": 600000, "noMin": False, "amount": 0, "cur": 0, "est": 0, "full": 600000, "route": "외식·국세"},
+        {"id": "mgs", "name": "하나 MG+S", "goal": 1000000, "noMin": False, "amount": 0, "cur": 0, "est": 0, "full": 1000000, "route": "매쓰플랫·기타"},
+        {"id": "rpm", "name": "신한 RPM+ Platinum#", "goal": 1000000, "noMin": False, "amount": 0, "cur": 0, "est": 0, "full": 1000000, "route": "주유·상품권"},
+        {"id": "hipoint", "name": "신한 Hi-Point (개인)", "goal": 1500000, "noMin": False, "amount": 0, "cur": 0, "est": 0, "full": 1500000, "route": "아파트 관리비·개인생활비"},
+        {"id": "lotte", "name": "롯데 LG헬로비전", "goal": 1000000, "noMin": False, "amount": 0, "cur": 0, "est": 0, "full": 1000000, "route": "생활 결제"},
+        {"id": "goat", "name": "BC 바로 GOAT", "goal": 1000000, "noMin": True, "amount": 0, "cur": 0, "est": 0, "full": 1000000, "route": "무실적 · 100만원 한도 적립"},
     ]
+
+
+def _load_asset_full(force: bool = False) -> dict:
+    if "asset_full" in st.session_state and not force:
+        return st.session_state["asset_full"]
+
+    data = _default_asset_full()
+    if sheet_api.is_configured():
+        try:
+            remote = sheet_api.get_kv("asset_full")
+            if isinstance(remote, dict):
+                for section in ("academy", "cigar", "invest"):
+                    if isinstance(remote.get(section), dict):
+                        data[section].update(remote[section])
+                if remote.get("updatedAt"):
+                    data["updatedAt"] = remote["updatedAt"]
+        except Exception as e:
+            st.warning(f"구글 시트에서 자산 기록을 불러오지 못했습니다: {e}")
+
+    st.session_state["asset_full"] = data
+    return data
+
+
+def _save_asset_full(data: dict, msg: str = "자산 기록이 구글 시트에 저장되었습니다."):
+    data["updatedAt"] = int(time.time() * 1000)
+    st.session_state["asset_full"] = data
+    if sheet_api.is_configured():
+        try:
+            sheet_api.set_kv("asset_full", data)
+            st.toast(f"☁️ {msg}")
+        except Exception as e:
+            st.error(f"시트 저장 실패: {e}")
+    else:
+        st.toast("로컬 세션에 저장되었습니다.")
 
 
 def _load_books(force: bool = False) -> dict:
@@ -90,7 +168,6 @@ def _load_spend(force: bool = False) -> list[dict]:
             if isinstance(remote, list) and len(remote) > 0:
                 cards = remote
             elif isinstance(remote, dict):
-                # Legacy dict {card_id: amount} compatibility
                 for c in cards:
                     if c["id"] in remote:
                         c["amount"] = int(remote[c["id"]] or 0)
@@ -113,183 +190,698 @@ def _save_spend(cards: list[dict], msg: str = "카드 실적이 구글 시트에
         st.toast("로컬 세션에 저장되었습니다.")
 
 
-def _load_overview(force: bool = False) -> dict:
-    if "asset_overview" in st.session_state and not force:
-        return st.session_state["asset_overview"]
-
-    ov = _default_overview()
-    if sheet_api.is_configured():
-        try:
-            remote = sheet_api.get_kv("asset_overview")
-            if isinstance(remote, dict):
-                ov.update(remote)
-        except Exception as e:
-            st.warning(f"총괄 자산 데이터 불러오기 실패: {e}")
-
-    st.session_state["asset_overview"] = ov
-    return ov
-
-
-def _save_overview(ov: dict, msg: str = "총괄 자산 현황이 구글 시트에 저장되었습니다."):
-    ov["updatedAt"] = int(time.time() * 1000)
-    st.session_state["asset_overview"] = ov
-    if sheet_api.is_configured():
-        try:
-            sheet_api.set_kv("asset_overview", ov)
-            st.toast(f"☁️ {msg}")
-        except Exception as e:
-            st.error(f"총괄 자산 저장 실패: {e}")
+def _has_history(data: dict) -> bool:
+    return bool(
+        data["academy"].get("yearly")
+        or data["cigar"].get("totalRev")
+        or data["invest"].get("annual")
+    )
 
 
 def render():
+    data = _load_asset_full()
+    books_data = _load_books()
+    cards = _load_spend()
+
     h1, h2 = st.columns([6, 1.5])
     with h1:
-        st.subheader("📊 자산 · 학원 교재 · 카드 실적 통합 대시보드")
+        st.subheader("📊 자산 · 학원 · 시가샵 · 투자 · 소비 통합 대시보드")
     with h2:
         if st.button("🔄 전체 새로고침", key="asset_refresh_all", use_container_width=True):
+            _load_asset_full(force=True)
             _load_books(force=True)
             _load_spend(force=True)
-            _load_overview(force=True)
             st.rerun()
 
-    tab_ov, tab_books, tab_spend, tab_strat = st.tabs([
-        "🌐 총괄 자산 현황",
-        "📚 학원 교재 재고 (`책` 탭 양방향)",
-        "💳 9카드 실적 관리",
-        "📈 투자·CFD 운용 메모",
+    # 과거 기록이 비어 있을 때 상단에 1회 복원 안내 표시
+    if not _has_history(data):
+        st.info(
+            "📥 **아직 구글 시트(`통합_DB`)에 학원·시가샵·투자 과거 기록이 올라가 있지 않습니다.** "
+            "아래 **`🌐 총괄`** 탭의 **[📤 기존 자산 기록 JSON 복원]**에서 `asset_history_seed.json` 파일을 한 번만 업로드하면 모든 과거 기록이 비공개 구글 시트에 즉시 저장됩니다."
+        )
+
+    tab_ov, tab_acad, tab_cigar, tab_inv, tab_spend = st.tabs([
+        "🌐 총괄",
+        "🏫 학원 (매출·교재)",
+        "🚬 시가샵 (현금흐름)",
+        "📈 투자 (계좌·CFD)",
+        "💳 소비 (9카드)",
     ])
 
-    # ==================== TAB 1: 총괄 자산 현황 ====================
+    # ==========================================================================
+    # TAB 1: 🌐 총괄 (Overview + JSON 복원/백업)
+    # ==========================================================================
     with tab_ov:
-        ov = _load_overview()
-        books_data = _load_books()
-        book_val = sum(_calc_assessed(b.get("listPrice", 0), b.get("grade", "B")) * int(b.get("qty", 0) or 0) for b in books_data.get("books", []))
-        cigar_items = st.session_state.get("cigar_items", [])
-        cigar_val = sum(x["qty"] * x["price"] for x in cigar_items if not x.get("isIncoming"))
+        acad_y = data["academy"].get("yearly", [])
+        acad_total = sum(int(r.get("t", 0) or 0) + int(r.get("s", 0) or 0) + int(r.get("c", 0) or 0) for r in acad_y)
+        acad_2026_m = data["academy"].get("monthly2026", [])
+        acad_ytd = sum(int(r.get("매출", 0) or 0) for r in acad_2026_m)
 
-        accts = ov.get("accounts", [])
-        fin_sum = sum(int(a.get("평가금액", 0) or 0) for a in accts)
+        cg = data["cigar"]
+        cg_rev = int(cg.get("totalRev", 0) or 0)
+        cg_pur = int(cg.get("totalPur", 0) or 0)
+        cg_net = cg_rev - cg_pur
+
+        # 실시간 시가샵 재고 탭을 이미 조회했으면 실시간 실물가치 반영
+        live_cigar = st.session_state.get("cigar_items", [])
+        if live_cigar:
+            cg_inv_val = sum(x["qty"] * x["price"] for x in live_cigar if not x.get("isIncoming") and x.get("qty", 0) > 0)
+            cg_inv_src = "실시간 시트 연동"
+        else:
+            cg_inv_val = int(cg.get("invTotalVal", 0) or 0)
+            cg_inv_src = "저장된 기준값"
+
+        book_val = sum(
+            _calc_assessed(b.get("listPrice", 0), b.get("grade", "B")) * int(b.get("qty", 0) or 0)
+            for b in books_data.get("books", [])
+        )
+
+        inv_annual = data["invest"].get("annual", [])
+        inv_cum_all = int(inv_annual[-1].get("cAll", 0) or 0) if inv_annual else 0
+        inv_cum_spot = int(inv_annual[-1].get("cSpot", 0) or 0) if inv_annual else 0
 
         k1, k2, k3, k4 = st.columns(4)
-        k1.metric("금융·투자 계좌 합계", f"{fin_sum:,}원")
-        k2.metric("학원 교재 평가가치", f"{book_val:,}원", f"{sum(int(b.get('qty', 0) or 0) for b in books_data.get('books', []))}권")
-        k3.metric("시가샵 실물 재고가치", f"{cigar_val:,}원" if cigar_items else "재고 탭 조회 시 반영")
-        k4.metric("합산 파악 자산", f"{fin_sum + book_val + cigar_val:,}원")
+        k1.metric("🏫 학원 누적 매출", _fmt_krw(acad_total), f"2026년 {_fmt_krw(acad_ytd)}")
+        k2.metric("🚬 시가샵 누적 매출", _fmt_krw(cg_rev), f"현금순익 {_fmt_sign_krw(cg_net)}")
+        k3.metric("📈 투자 누적 실현손익", _fmt_sign_krw(inv_cum_all), f"현물만 {_fmt_sign_krw(inv_cum_spot)}")
+        k4.metric("📦 실물 재고 (교재+시가)", _fmt_krw(book_val + cg_inv_val), f"교재 {_fmt_krw(book_val)} · 시가 {cg_inv_src}")
 
-        st.markdown("#### 💼 계좌군별 평가금액 수정 (수정 후 아래 [저장] 클릭)")
-        df_acct = pd.DataFrame(accts)
-        edited_df = st.data_editor(
-            df_acct,
-            num_rows="dynamic",
-            use_container_width=True,
-            hide_index=True,
-            key="ov_acct_editor",
-        )
-        if st.button("💾 계좌군 현황 구글 시트 저장", type="primary", key="save_ov_accts"):
-            ov["accounts"] = edited_df.fillna({"구분": "", "평가금액": 0, "비고": ""}).to_dict(orient="records")
-            _save_overview(ov)
-            st.rerun()
-
-    # ==================== TAB 2: 학원 교재 재고 ('책' 탭 양방향) ====================
-    with tab_books:
-        bdata = _load_books()
-        books = bdata.get("books", [])
-        sales = bdata.get("sales", [])
-
-        total_qty = sum(int(b.get("qty", 0) or 0) for b in books)
-        total_list = sum(int(b.get("listPrice", 0) or 0) * int(b.get("qty", 0) or 0) for b in books)
-        total_ass = sum(_calc_assessed(b.get("listPrice", 0), b.get("grade", "B")) * int(b.get("qty", 0) or 0) for b in books)
-
-        bk1, bk2, bk3, bk4 = st.columns(4)
-        bk1.metric("보유 교재 권수", f"{total_qty:,}권", f"{len(books)}종")
-        bk2.metric("정가 총액", f"{total_list:,}원")
-        bk3.metric("등급 평가가치 (85/75/65%)", f"{total_ass:,}원")
-        bk4.metric("누적 판매 기록", f"{len(sales)}건")
-
-        with st.expander("➕ 새 교재 입고 추가 (`책` 탭에 행 자동 추가)", expanded=False):
-            with st.form("add_book_form", clear_on_submit=True):
-                c1, c2, c3, c4, c5 = st.columns([1.2, 2.8, 1, 1.3, 1])
-                b_lvl = c1.selectbox("과정", ["초등", "중등", "고등", "기타"], index=1)
-                b_title = c2.text_input("교재명")
-                b_grade = c3.selectbox("등급", ["A", "B", "C"], index=1)
-                b_lp = c4.number_input("정가(원)", 1000, 200000, 15000, 500)
-                b_qty = c5.number_input("수량", 1, 500, 1)
-                b_note = st.text_input("비고 (연구용 등)")
-                if st.form_submit_button("교재 추가 및 시트 저장", type="primary"):
-                    if b_title.strip():
-                        next_id = max([int(x.get("id", 0) or 0) for x in books] + [0]) + 1
-                        books.append({
-                            "id": next_id,
-                            "level": b_lvl,
-                            "title": b_title.strip(),
-                            "grade": b_grade,
-                            "listPrice": int(b_lp),
-                            "qty": int(b_qty),
-                            "note": b_note.strip(),
+        col_o1, col_o2 = st.columns(2)
+        with col_o1:
+            with st.container(border=True):
+                st.markdown("**📊 2026년 월별 사업 매출 비교 (학원 vs 시가샵)**")
+                cg_m26 = cg.get("monthly2026", [])
+                if acad_2026_m:
+                    rows_cmp = []
+                    for i, row in enumerate(acad_2026_m):
+                        rows_cmp.append({
+                            "월": row.get("월", f"26-{i+1:02d}"),
+                            "학원 매출": int(row.get("매출", 0) or 0),
+                            "시가샵 매출": int(cg_m26[i]) if i < len(cg_m26) else 0,
                         })
-                        bdata["books"] = books
-                        _save_books(bdata, f"'{b_title.strip()}' 교재가 '책' 탭에 추가되었습니다.")
+                    df_cmp = pd.DataFrame(rows_cmp).set_index("월")
+                    st.bar_chart(df_cmp)
+                else:
+                    st.caption("월별 매출 데이터가 없습니다.")
+
+        with col_o2:
+            with st.container(border=True):
+                st.markdown("**💼 계좌별 투자 누적 손익 현황**")
+                inv_accts = data["invest"].get("accounts", [])
+                if inv_accts:
+                    df_acc = pd.DataFrame(inv_accts)
+                    st.bar_chart(df_acc.set_index("계좌")["누적손익"])
+                else:
+                    st.caption("계좌별 손익 데이터가 없습니다.")
+
+        # 데이터 일괄 복원 / 백업
+        with st.expander("📤 기존 자산 기록 JSON 복원 & 📥 백업 (구글 시트 `통합_DB` 양방향)", expanded=(not _has_history(data))):
+            st.caption("내 PC에 저장된 `asset_history_seed.json` 또는 백업 JSON 파일을 업로드하면 구글 시트에 영구 저장됩니다. (GitHub에는 절대 올리지 마세요.)")
+            up_file = st.file_uploader("JSON 파일 선택", type=["json"], key="asset_full_upload")
+            if up_file is not None:
+                if st.button("☁️ 구글 시트에 일괄 복원 저장", type="primary", key="asset_full_restore_btn"):
+                    try:
+                        loaded = json.load(up_file)
+                        if isinstance(loaded, dict):
+                            for sec in ("academy", "cigar", "invest"):
+                                if isinstance(loaded.get(sec), dict):
+                                    data[sec].update(loaded[sec])
+                            _save_asset_full(data, "학원·시가샵·투자 과거 기록이 구글 시트에 모두 복원되었습니다!")
+                            if isinstance(loaded.get("spending"), list) and len(loaded["spending"]) > 0:
+                                _save_spend(loaded["spending"], "9카드 실적도 함께 복원되었습니다!")
+                            st.rerun()
+                    except Exception as e:
+                        st.error(f"JSON 복원 실패: {e}")
+
+            backup_bundle = {
+                "version": 2,
+                "academy": data["academy"],
+                "cigar": data["cigar"],
+                "invest": data["invest"],
+                "spending": cards,
+            }
+            st.download_button(
+                "📥 현재 자산 전체 기록 JSON 백업 다운로드",
+                data=json.dumps(backup_bundle, ensure_ascii=False, indent=2),
+                file_name=f"asset_full_backup_{_today_str()}.json",
+                mime="application/json",
+            )
+
+    # ==========================================================================
+    # TAB 2: 🏫 학원 (매출·공과금·시뮬레이터 + 교재 재고 '책' 탭 양방향)
+    # ==========================================================================
+    with tab_acad:
+        sub_a1, sub_a2 = st.tabs(["📈 학원 매출·공과금 & 시뮬레이터", "📚 교재 재고 (`책` 탭 양방향)"])
+
+        with sub_a1:
+            acad_y = data["academy"].get("yearly", [])
+            acad_m = data["academy"].get("monthly2026", [])
+            acad_u = data["academy"].get("utilities", [])
+
+            if acad_y:
+                df_ay = pd.DataFrame(acad_y)
+                for col_k in ("t", "s", "c"):
+                    if col_k not in df_ay.columns:
+                        df_ay[col_k] = 0
+                df_ay["합계"] = df_ay["t"] + df_ay["s"] + df_ay["c"]
+
+                best_row = df_ay.loc[df_ay["합계"].idxmax()]
+                latest_row = df_ay.iloc[-1]
+                ak1, ak2, ak3 = st.columns(3)
+                ak1.metric("누적 총 매출", _fmt_krw(df_ay["합계"].sum()), f"{len(df_ay)}개 연도 합산")
+                ak2.metric(f"최근 연도 ({latest_row['y']}년)", _fmt_krw(latest_row["합계"]))
+                ak3.metric(f"최고 매출 연도 ({best_row['y']}년)", _fmt_krw(best_row["합계"]))
+
+                st.markdown("#### 📊 연도별 학원 매출 추이 (이체 · 특강/기타 · 현금/카드)")
+                df_chart_y = df_ay.rename(columns={"y": "연도", "t": "이체(수업료)", "s": "특강·기타", "c": "현금·카드"}).set_index("연도")
+                st.bar_chart(df_chart_y[["이체(수업료)", "특강·기타", "현금·카드"]])
+
+                with st.expander("✏️ 연도별 학원 매출 수정 (구글 시트 저장)", expanded=False):
+                    ed_ay = st.data_editor(
+                        df_ay[["y", "t", "s", "c"]].rename(columns={"y": "연도", "t": "이체", "s": "특강기타", "c": "현금카드"}),
+                        num_rows="dynamic",
+                        use_container_width=True,
+                        hide_index=True,
+                        key="ed_acad_yearly",
+                    )
+                    if st.button("💾 연도별 매출 저장", type="primary", key="save_acad_yearly"):
+                        out_y = []
+                        for _, r in ed_ay.dropna(subset=["연도"]).iterrows():
+                            out_y.append({
+                                "y": str(r["연도"]).strip(),
+                                "t": int(r.get("이체", 0) or 0),
+                                "s": int(r.get("특강기타", 0) or 0),
+                                "c": int(r.get("현금카드", 0) or 0),
+                            })
+                        data["academy"]["yearly"] = out_y
+                        _save_asset_full(data, "학원 연도별 매출을 저장했습니다.")
                         st.rerun()
 
-        q_book = st.text_input("교재명 검색", placeholder="교재명으로 필터링...", key="book_search").strip().lower()
-        for idx, b in enumerate(books):
-            if q_book and q_book not in str(b.get("title", "")).lower():
-                continue
-            ass_unit = _calc_assessed(b.get("listPrice", 0), b.get("grade", "B"))
-            qty = int(b.get("qty", 0) or 0)
+            c_am1, c_am2 = st.columns(2)
+            with c_am1:
+                with st.container(border=True):
+                    st.markdown("**📅 2026년 월별 학원 매출**")
+                    if acad_m:
+                        df_am = pd.DataFrame(acad_m)
+                        st.bar_chart(df_am.set_index("월")["매출"])
+                        with st.expander("✏️ 2026 월별 매출 수정", expanded=False):
+                            ed_am = st.data_editor(df_am, num_rows="dynamic", use_container_width=True, hide_index=True, key="ed_acad_m26")
+                            if st.button("💾 월별 매출 저장", key="save_acad_m26"):
+                                data["academy"]["monthly2026"] = [
+                                    {"월": str(r["월"]), "매출": int(r["매출"] or 0)}
+                                    for _, r in ed_am.dropna(subset=["월"]).iterrows()
+                                ]
+                                _save_asset_full(data, "2026 학원 월별 매출을 저장했습니다.")
+                                st.rerun()
+                    else:
+                        st.caption("월별 매출 기록이 없습니다.")
+
+            with c_am2:
+                with st.container(border=True):
+                    st.markdown("**⚡ 학원 관리비 · 전기료 공과금 추이**")
+                    if acad_u:
+                        df_au = pd.DataFrame(acad_u).rename(columns={"m": "월", "mgmt": "관리비", "hi": "전기(하이포인트)", "mr": "전기(미스터라이프)"})
+                        st.bar_chart(df_au.set_index("월")[["관리비", "전기(하이포인트)", "전기(미스터라이프)"]])
+                        with st.expander("✏️ 공과금 내역 수정", expanded=False):
+                            ed_au = st.data_editor(df_au, num_rows="dynamic", use_container_width=True, hide_index=True, key="ed_acad_util")
+                            if st.button("💾 공과금 저장", key="save_acad_util"):
+                                data["academy"]["utilities"] = [
+                                    {
+                                        "m": str(r["월"]),
+                                        "mgmt": int(r.get("관리비", 0) or 0),
+                                        "hi": int(r.get("전기(하이포인트)", 0) or 0),
+                                        "mr": int(r.get("전기(미스터라이프)", 0) or 0),
+                                    }
+                                    for _, r in ed_au.dropna(subset=["월"]).iterrows()
+                                ]
+                                _save_asset_full(data, "학원 공과금 내역을 저장했습니다.")
+                                st.rerun()
+                    else:
+                        st.caption("공과금 기록이 없습니다.")
+
+            # 학원 수익 시뮬레이터
             with st.container(border=True):
-                c1, c2, c3, c4, c5 = st.columns([3.5, 1.5, 1.6, 1.3, 1.0])
-                c1.markdown(f"**[{b.get('level', '중등')}]** {b.get('title', '')} &nbsp; `{b.get('grade', 'B')}급`")
-                c1.caption(f"정가 {int(b.get('listPrice', 0)):,}원 → 평가단가 {ass_unit:,}원 · {b.get('note', '')}")
+                st.markdown("**🧮 학원 월 순수익 & 손익분기(BEP) 시뮬레이터**")
+                s1, s2 = st.columns([3, 1.5])
+                sim_rev = s1.slider("예상 월 매출 (원)", 3000000, 25000000, 12000000, 500000, format="%d원", key="acad_sim_rev")
+                sim_labor = s2.checkbox("보조강사 인건비 (+200만)", value=False, key="acad_sim_labor")
+                fixed_cost = 1162380 + (2000000 if sim_labor else 0)
+                net_profit = sim_rev - fixed_cost
+                margin = (net_profit / sim_rev * 100) if sim_rev > 0 else 0
+                bep_stu = fixed_cost / 467500
+                sm1, sm2, sm3, sm4 = st.columns(4)
+                sm1.metric("고정비 합계", _fmt_krw(fixed_cost))
+                sm2.metric("예상 월 순수익", _fmt_sign_krw(net_profit))
+                sm3.metric("순이익률", f"{margin:.1f}%")
+                sm4.metric("손익분기 원생 수", f"{bep_stu:.1f}명")
 
-                c2.markdown(f"**{ass_unit * qty:,}원**")
-                c2.caption("평가합계")
+        with sub_a2:
+            books = books_data.get("books", [])
+            sales = books_data.get("sales", [])
 
-                bm, bq, bp = c3.columns([1, 1.2, 1])
-                if bm.button("➖", key=f"bk_m_{idx}", use_container_width=True):
-                    b["qty"] = max(0, qty - 1)
-                    _save_books(bdata, f"'{b['title']}' 수량 {b['qty']}권으로 수정됨")
+            total_qty = sum(int(b.get("qty", 0) or 0) for b in books)
+            total_list = sum(int(b.get("listPrice", 0) or 0) * int(b.get("qty", 0) or 0) for b in books)
+            total_ass = sum(_calc_assessed(b.get("listPrice", 0), b.get("grade", "B")) * int(b.get("qty", 0) or 0) for b in books)
+
+            bk1, bk2, bk3, bk4 = st.columns(4)
+            bk1.metric("보유 교재 권수", f"{total_qty:,}권", f"{len(books)}종")
+            bk2.metric("정가 총액", _fmt_krw(total_list))
+            bk3.metric("등급 평가가치 (85/75/65%)", _fmt_krw(total_ass))
+            bk4.metric("누적 판매 기록", f"{len(sales)}건")
+
+            with st.expander("➕ 새 교재 입고 추가 (`책` 탭에 행 자동 추가)", expanded=False):
+                with st.form("add_book_form", clear_on_submit=True):
+                    c1, c2, c3, c4, c5 = st.columns([1.2, 2.8, 1, 1.3, 1])
+                    b_lvl = c1.selectbox("과정", ["초등", "중등", "고등", "기타"], index=1)
+                    b_title = c2.text_input("교재명")
+                    b_grade = c3.selectbox("등급", ["A", "B", "C"], index=1)
+                    b_lp = c4.number_input("정가(원)", 1000, 200000, 15000, 500)
+                    b_qty = c5.number_input("수량", 1, 500, 1)
+                    b_note = st.text_input("비고 (연구용 등)")
+                    if st.form_submit_button("교재 추가 및 시트 저장", type="primary"):
+                        if b_title.strip():
+                            next_id = max([int(x.get("id", 0) or 0) for x in books] + [0]) + 1
+                            books.append({
+                                "id": next_id,
+                                "level": b_lvl,
+                                "title": b_title.strip(),
+                                "grade": b_grade,
+                                "listPrice": int(b_lp),
+                                "qty": int(b_qty),
+                                "note": b_note.strip(),
+                            })
+                            books_data["books"] = books
+                            _save_books(books_data, f"'{b_title.strip()}' 교재가 '책' 탭에 추가되었습니다.")
+                            st.rerun()
+
+            q_book = st.text_input("교재명 검색", placeholder="교재명으로 필터링...", key="book_search").strip().lower()
+            for idx, b in enumerate(books):
+                if q_book and q_book not in str(b.get("title", "")).lower():
+                    continue
+                ass_unit = _calc_assessed(b.get("listPrice", 0), b.get("grade", "B"))
+                qty = int(b.get("qty", 0) or 0)
+                with st.container(border=True):
+                    c1, c2, c3, c4, c5 = st.columns([3.5, 1.5, 1.6, 1.3, 1.0])
+                    c1.markdown(f"**[{b.get('level', '중등')}]** {b.get('title', '')} &nbsp; `{b.get('grade', 'B')}급`")
+                    c1.caption(f"정가 {int(b.get('listPrice', 0)):,}원 → 평가단가 {ass_unit:,}원 · {b.get('note', '')}")
+
+                    c2.markdown(f"**{ass_unit * qty:,}원**")
+                    c2.caption("평가합계")
+
+                    bm, bq, bp = c3.columns([1, 1.2, 1])
+                    if bm.button("➖", key=f"bk_m_{idx}", use_container_width=True):
+                        b["qty"] = max(0, qty - 1)
+                        _save_books(books_data, f"'{b['title']}' 수량 {b['qty']}권으로 수정됨")
+                        st.rerun()
+                    bq.markdown(f"<div style='text-align:center;font-weight:700;padding-top:6px'>{qty}권</div>", unsafe_allow_html=True)
+                    if bp.button("➕", key=f"bk_p_{idx}", use_container_width=True):
+                        b["qty"] = qty + 1
+                        _save_books(books_data, f"'{b['title']}' 수량 {b['qty']}권으로 수정됨")
+                        st.rerun()
+
+                    if c4.button("📦 1권 출고", key=f"bk_sell_{idx}", disabled=(qty <= 0), use_container_width=True):
+                        b["qty"] = qty - 1
+                        sales.insert(0, {
+                            "date": _today_str(),
+                            "title": b["title"],
+                            "grade": b.get("grade", "B"),
+                            "qty": 1,
+                            "amount": ass_unit,
+                        })
+                        books_data["sales"] = sales[:100]
+                        _save_books(books_data, f"'{b['title']}' 1권 출고 처리 완료")
+                        st.rerun()
+
+                    if c5.button("삭제", key=f"bk_del_{idx}", use_container_width=True):
+                        books.pop(idx)
+                        books_data["books"] = books
+                        _save_books(books_data, "교재 행이 '책' 탭에서 삭제되었습니다.")
+                        st.rerun()
+
+            if sales:
+                with st.expander("🧾 최근 교재 출고(판매) 이력", expanded=False):
+                    st.dataframe(pd.DataFrame(sales), use_container_width=True, hide_index=True)
+
+    # ==========================================================================
+    # TAB 3: 🚬 시가샵 (누적 매출·매입·현금흐름·브랜드·시뮬레이터)
+    # ==========================================================================
+    with tab_cigar:
+        cg = data["cigar"]
+        live_cigar = st.session_state.get("cigar_items", [])
+        if live_cigar:
+            phys_items = [x for x in live_cigar if not x.get("isIncoming") and x.get("qty", 0) > 0]
+            cur_inv_val = sum(x["qty"] * x["price"] for x in phys_items)
+            cur_inv_kinds = len(phys_items)
+            cur_inv_units = sum(x["qty"] for x in phys_items)
+        else:
+            cur_inv_val = int(cg.get("invTotalVal", 0) or 0)
+            cur_inv_kinds = int(cg.get("invKinds", 0) or 0)
+            cur_inv_units = int(cg.get("invUnits", 0) or 0)
+
+        tot_rev = int(cg.get("totalRev", 0) or 0)
+        ytd_rev = int(cg.get("ytdRev", 0) or 0)
+        tot_pur = int(cg.get("totalPur", 0) or 0)
+        ytd_pur = int(cg.get("ytdPur", 0) or 0)
+        cash_net = tot_rev - tot_pur
+
+        ck1, ck2, ck3, ck4 = st.columns(4)
+        ck1.metric("누적 총 매출", _fmt_krw(tot_rev), f"올해 {_fmt_krw(ytd_rev)}")
+        ck2.metric("누적 총 매입", _fmt_krw(tot_pur), f"올해 {_fmt_krw(ytd_pur)}")
+        ck3.metric("누적 순현금흐름", _fmt_sign_krw(cash_net), "매출 - 매입")
+        ck4.metric("실물 재고 가치", _fmt_krw(cur_inv_val), f"{cur_inv_kinds}종 · {cur_inv_units}개")
+
+        if not live_cigar and sheet_api.is_configured():
+            if st.button("🔄 실시간 `전체재고` 시트에서 현재 실물가치 불러오기", key="asset_pull_live_cigar"):
+                try:
+                    raw_c = sheet_api.get_cigar_inv()
+                    phys_v = sum(int(r.get("stock", 0) or 0) * int(r.get("price", 0) or 0) for r in raw_c if not r.get("isIncoming") and int(r.get("stock", 0) or 0) > 0)
+                    phys_k = sum(1 for r in raw_c if not r.get("isIncoming") and int(r.get("stock", 0) or 0) > 0)
+                    phys_u = sum(int(r.get("stock", 0) or 0) for r in raw_c if not r.get("isIncoming") and int(r.get("stock", 0) or 0) > 0)
+                    cg["invTotalVal"] = phys_v
+                    cg["invKinds"] = phys_k
+                    cg["invUnits"] = phys_u
+                    _save_asset_full(data, f"실시간 실물 재고가치({_fmt_krw(phys_v)})를 반영했습니다.")
                     st.rerun()
-                bq.markdown(f"<div style='text-align:center;font-weight:700;padding-top:6px'>{qty}권</div>", unsafe_allow_html=True)
-                if bp.button("➕", key=f"bk_p_{idx}", use_container_width=True):
-                    b["qty"] = qty + 1
-                    _save_books(bdata, f"'{b['title']}' 수량 {b['qty']}권으로 수정됨")
-                    st.rerun()
+                except Exception as e:
+                    st.error(f"실시간 재고 조회 실패: {e}")
 
-                if c4.button("📦 1권 출고", key=f"bk_sell_{idx}", disabled=(qty <= 0), use_container_width=True):
-                    b["qty"] = qty - 1
-                    sales.insert(0, {
-                        "date": _today_str(),
-                        "title": b["title"],
-                        "grade": b.get("grade", "B"),
-                        "qty": 1,
-                        "amount": ass_unit,
+        cc1, cc2 = st.columns(2)
+        with cc1:
+            with st.container(border=True):
+                st.markdown("**📈 월별 매출 vs 매입 추이**")
+                months = cg.get("months", [])
+                revs = cg.get("revSeries", [])
+                purs = cg.get("purSeries", [])
+                cums = cg.get("cumSeries", [])
+                if months:
+                    df_cg = pd.DataFrame({
+                        "월": months,
+                        "매출": revs[:len(months)],
+                        "매입": purs[:len(months)],
+                        "누적현금흐름": cums[:len(months)],
                     })
-                    bdata["sales"] = sales[:100]
-                    _save_books(bdata, f"'{b['title']}' 1권 출고 처리 완료")
+                    st.bar_chart(df_cg.set_index("월")[["매출", "매입"]])
+                    st.markdown("**💹 누적 현금흐름 추이 (BEP 돌파 확인)**")
+                    st.line_chart(df_cg.set_index("월")[["누적현금흐름"]])
+                else:
+                    st.caption("시가샵 월별 현금흐름 기록이 없습니다.")
+
+        with cc2:
+            with st.container(border=True):
+                st.markdown("**🏷️ 브랜드별 보유·매출 비중 TOP**")
+                brands = cg.get("brands", [])
+                if brands:
+                    df_br = pd.DataFrame(brands)
+                    st.bar_chart(df_br.set_index("브랜드")["금액"])
+                else:
+                    st.caption("브랜드 요약 데이터가 없습니다.")
+
+            with st.container(border=True):
+                st.markdown("**🧮 청산가치 & 최종 ROI 시뮬레이터**")
+                sc_a, sc_b = st.columns([2.5, 1.5])
+                rec_rate = sc_a.slider("재고 판매·회수율 (%)", 50, 100, 85, 5, key="cg_sim_rate") / 100.0
+                box_disc = sc_b.checkbox("박스 할인 (-13만)", value=False, key="cg_sim_disc")
+                sim_inv = int(round(max(0, cur_inv_val - (130000 if box_disc else 0)) * rec_rate))
+                sim_net = cash_net + sim_inv
+                sim_roi = (sim_net / tot_pur * 100) if tot_pur > 0 else 0
+                sm1, sm2, sm3 = st.columns(3)
+                sm1.metric("예상 재고 회수", _fmt_krw(sim_inv))
+                sm2.metric("최종 순이익", _fmt_sign_krw(sim_net))
+                sm3.metric("누적 ROI", f"{sim_roi:.1f}%")
+
+        # 시가샵 누적 수치 / 월별 내역 수정
+        with st.expander("✏️ 시가샵 누적 매출·매입 & 월별 현금흐름 수정", expanded=False):
+            with st.form("edit_cigar_totals"):
+                e1, e2, e3, e4 = st.columns(4)
+                n_trev = e1.number_input("누적 총 매출", value=tot_rev, step=10000)
+                n_yrev = e2.number_input("올해 매출(YTD)", value=ytd_rev, step=10000)
+                n_tpur = e3.number_input("누적 총 매입", value=tot_pur, step=10000)
+                n_ypur = e4.number_input("올해 매입(YTD)", value=ytd_pur, step=10000)
+                if st.form_submit_button("💾 시가샵 총괄 수치 저장", type="primary"):
+                    cg["totalRev"] = int(n_trev)
+                    cg["ytdRev"] = int(n_yrev)
+                    cg["totalPur"] = int(n_tpur)
+                    cg["ytdPur"] = int(n_ypur)
+                    _save_asset_full(data, "시가샵 누적 매출·매입 수치를 저장했습니다.")
                     st.rerun()
 
-                if c5.button("삭제", key=f"bk_del_{idx}", use_container_width=True):
-                    books.pop(idx)
-                    bdata["books"] = books
-                    _save_books(bdata, "교재 행이 '책' 탭에서 삭제되었습니다.")
+            if cg.get("months"):
+                df_cg_ed = pd.DataFrame({
+                    "월": cg["months"],
+                    "매출": cg["revSeries"][:len(cg["months"])],
+                    "매입": cg["purSeries"][:len(cg["months"])],
+                    "누적현금흐름": cg["cumSeries"][:len(cg["months"])],
+                })
+                edited_cg = st.data_editor(df_cg_ed, num_rows="dynamic", use_container_width=True, hide_index=True, key="ed_cg_cf")
+                if st.button("💾 월별 현금흐름 저장", key="save_cg_cf"):
+                    clean_df = edited_cg.dropna(subset=["월"])
+                    cg["months"] = [str(x) for x in clean_df["월"].tolist()]
+                    cg["revSeries"] = [int(x or 0) for x in clean_df["매출"].tolist()]
+                    cg["purSeries"] = [int(x or 0) for x in clean_df["매입"].tolist()]
+                    cg["cumSeries"] = [int(x or 0) for x in clean_df["누적현금흐름"].tolist()]
+                    _save_asset_full(data, "시가샵 월별 현금흐름을 저장했습니다.")
                     st.rerun()
 
-        if sales:
-            with st.expander("🧾 최근 교재 출고(판매) 이력", expanded=False):
-                st.dataframe(pd.DataFrame(sales), use_container_width=True, hide_index=True)
+    # ==========================================================================
+    # TAB 4: 📈 투자 (연도별·월별 · 계좌별 TOP · CFD · 보유종목 · 입출금)
+    # ==========================================================================
+    with tab_inv:
+        inv = data["invest"]
+        inc_cfd = st.radio(
+            "손익 집계 기준",
+            ["CFD 포함 (전체)", "현물·ETF만 (CFD 제외)"],
+            horizontal=True,
+            key="inv_cfd_mode",
+        ) == "CFD 포함 (전체)"
 
-    # ==================== TAB 3: 9카드 실적 관리 ====================
+        annual = inv.get("annual", [])
+        monthly = inv.get("monthly2026", [])
+        accts = inv.get("accounts", [])
+
+        if annual:
+            last_a = annual[-1]
+            tot_pnl = int(last_a.get("cAll" if inc_cfd else "cSpot", 0) or 0)
+            y26_pnl = int(last_a.get("all" if inc_cfd else "spot", 0) or 0)
+            cfd_26 = int(last_a.get("cfd", 0) or 0)
+        else:
+            tot_pnl = y26_pnl = cfd_26 = 0
+
+        holdings = inv.get("holdings", [])
+        hold_val = sum(int(h.get("매입금액", 0) or 0) for h in holdings)
+
+        ik1, ik2, ik3, ik4 = st.columns(4)
+        ik1.metric("누적 실현손익", _fmt_sign_krw(tot_pnl), "2020~2026 누적")
+        ik2.metric("2026년 실현손익", _fmt_sign_krw(y26_pnl))
+        ik3.metric("2026 CFD 손익", _fmt_sign_krw(cfd_26))
+        ik4.metric("등록 보유종목 매입액", _fmt_krw(hold_val), f"{len(holdings)}종목")
+
+        sub_i1, sub_i2, sub_i3, sub_i4 = st.tabs([
+            "📅 연도별·월별 손익",
+            "🏆 계좌별 TOP 승자·패자",
+            "⚡ CFD (월별 USD·종목별)",
+            "💼 보유종목·입출금·메모",
+        ])
+
+        # --- 투자 서브탭 1: 연도별·월별 손익 ---
+        with sub_i1:
+            if annual:
+                df_ann = pd.DataFrame(annual)
+                col_pnl = "all" if inc_cfd else "spot"
+                col_cum = "cAll" if inc_cfd else "cSpot"
+
+                ca1, ca2 = st.columns(2)
+                with ca1:
+                    st.markdown("**📊 연도별 실현손익 (2020~2026)**")
+                    st.bar_chart(df_ann.set_index("y")[[col_pnl]].rename(columns={col_pnl: "연간 손익"}))
+                with ca2:
+                    st.markdown("**📈 연도별 누적 손익 곡선**")
+                    st.line_chart(df_ann.set_index("y")[[col_cum]].rename(columns={col_cum: "누적 손익"}))
+
+                with st.expander("📋 연도별 계좌 상세표 & 수정", expanded=False):
+                    disp_ann = df_ann.rename(columns={
+                        "y": "연도", "kw": "키움해외", "so": "삼성해외", "sd": "삼성국내",
+                        "isa": "ISA", "gold": "금현물", "pen": "연금저축", "irp": "IRP",
+                        "cfd": "CFD", "spot": "현물합계", "all": "전체합계", "cSpot": "누적(현물)", "cAll": "누적(전체)"
+                    })
+                    st.dataframe(disp_ann, use_container_width=True, hide_index=True)
+            else:
+                st.info("연도별 투자 손익 기록이 없습니다. [🌐 총괄] 탭에서 기존 JSON을 복원해 주세요.")
+
+            st.divider()
+            if monthly:
+                df_m = pd.DataFrame(monthly)
+                col_mp = "all" if inc_cfd else "spot"
+                col_mc = "cAll" if inc_cfd else "cSpot"
+
+                cm1, cm2 = st.columns(2)
+                with cm1:
+                    st.markdown("**📊 2026년 월별 실현손익**")
+                    st.bar_chart(df_m.set_index("m")[[col_mp]].rename(columns={col_mp: "월간 손익"}))
+                with cm2:
+                    st.markdown("**📈 2026년 월별 누적 손익**")
+                    st.line_chart(df_m.set_index("m")[[col_mc]].rename(columns={col_mc: "2026 누적"}))
+
+                with st.expander("✏️ 2026 월별 실현손익 상세표 수정", expanded=False):
+                    ed_m = st.data_editor(
+                        df_m[["m", "kw", "so", "sd", "isa", "etc", "cfd"]].rename(columns={
+                            "m": "월", "kw": "키움해외", "so": "삼성해외", "sd": "삼성국내",
+                            "isa": "ISA", "etc": "연금·IRP·금", "cfd": "CFD"
+                        }),
+                        num_rows="dynamic",
+                        use_container_width=True,
+                        hide_index=True,
+                        key="ed_inv_m26",
+                    )
+                    if st.button("💾 2026 월별 손익 저장 (누적 자동 재계산)", type="primary", key="save_inv_m26"):
+                        new_m = []
+                        c_s = 0
+                        c_a = 0
+                        for _, r in ed_m.dropna(subset=["월"]).iterrows():
+                            kw = int(r.get("키움해외", 0) or 0)
+                            so = int(r.get("삼성해외", 0) or 0)
+                            sd = int(r.get("삼성국내", 0) or 0)
+                            isa_v = int(r.get("ISA", 0) or 0)
+                            etc = int(r.get("연금·IRP·금", 0) or 0)
+                            cfd_v = int(r.get("CFD", 0) or 0)
+                            sp = kw + so + sd + isa_v + etc
+                            al = sp + cfd_v
+                            c_s += sp
+                            c_a += al
+                            new_m.append({
+                                "m": str(r["월"]), "kw": kw, "so": so, "sd": sd, "isa": isa_v,
+                                "etc": etc, "cfd": cfd_v, "spot": sp, "all": al, "cSpot": c_s, "cAll": c_a,
+                            })
+                        inv["monthly2026"] = new_m
+                        _save_asset_full(data, "2026 월별 투자 손익을 저장했습니다.")
+                        st.rerun()
+
+        # --- 투자 서브탭 2: 계좌별 TOP 승자·패자 ---
+        with sub_i2:
+            top_map = inv.get("topStocks", {})
+            if not top_map:
+                st.info("계좌별 TOP 종목 데이터가 없습니다.")
+            else:
+                sel_acc = st.selectbox(
+                    "계좌 선택",
+                    list(top_map.keys()),
+                    format_func=lambda k: TOP_ACCT_LABELS.get(k, k),
+                    key="inv_top_sel",
+                )
+                acc_obj = top_map.get(sel_acc, {})
+                tw1, tw2 = st.columns(2)
+                with tw1:
+                    st.markdown("**🟢 수익 TOP 종목**")
+                    w_rows = acc_obj.get("w", [])
+                    if w_rows:
+                        df_w = pd.DataFrame(w_rows, columns=["종목명", "거래수", "매도금액", "실현손익", "수익률(%)"])
+                        st.dataframe(df_w, use_container_width=True, hide_index=True)
+                with tw2:
+                    st.markdown("**🔴 손실 TOP 종목**")
+                    l_rows = acc_obj.get("l", [])
+                    if l_rows:
+                        df_l = pd.DataFrame(l_rows, columns=["종목명", "거래수", "매도금액", "실현손익", "수익률(%)"])
+                        st.dataframe(df_l, use_container_width=True, hide_index=True)
+
+            if accts:
+                st.divider()
+                st.markdown("**💼 계좌별 누적 손익 요약**")
+                st.dataframe(pd.DataFrame(accts), use_container_width=True, hide_index=True)
+
+        # --- 투자 서브탭 3: CFD 월별 USD & 종목별 ---
+        with sub_i3:
+            cfd_m = inv.get("cfdMonthlyUsd", [])
+            cfd_s = inv.get("cfdSymbols", [])
+
+            if cfd_m:
+                st.markdown("**💵 2026년 CFD 월별 순손익 (USD)**")
+                df_cm = pd.DataFrame(cfd_m)
+                st.bar_chart(df_cm.set_index("월")["손익USD"])
+
+            if cfd_s:
+                sort_opt = st.selectbox(
+                    "종목 정렬 기준",
+                    ["순손익 높은순", "순손익 낮은순", "거래횟수 많은순"],
+                    key="cfd_sort_opt",
+                )
+                df_cs = pd.DataFrame(cfd_s)
+                if sort_opt == "순손익 높은순":
+                    df_cs = df_cs.sort_values("순손익USD", ascending=False)
+                elif sort_opt == "순손익 낮은순":
+                    df_cs = df_cs.sort_values("순손익USD", ascending=True)
+                else:
+                    df_cs = df_cs.sort_values("거래횟수", ascending=False)
+                st.dataframe(df_cs, use_container_width=True, hide_index=True)
+            else:
+                st.info("CFD 종목별 손익 기록이 없습니다.")
+
+        # --- 투자 서브탭 4: 보유종목 · 타사대체 · 키움 입출금 · 운용메모 ---
+        with sub_i4:
+            st.markdown("#### 💼 현재 보유 종목 현황 (직접 수정·추가 가능)")
+            df_h = pd.DataFrame(holdings) if holdings else pd.DataFrame(columns=["계좌", "종목명", "수량", "매입금액", "기준일"])
+            ed_h = st.data_editor(df_h, num_rows="dynamic", use_container_width=True, hide_index=True, key="ed_inv_holdings")
+            if st.button("💾 보유종목 구글 시트 저장", type="primary", key="save_inv_holdings"):
+                inv["holdings"] = ed_h.dropna(subset=["종목명"]).fillna({"계좌": "", "수량": 0, "매입금액": 0, "기준일": _today_str()}).to_dict(orient="records")
+                _save_asset_full(data, "보유 종목 현황을 저장했습니다.")
+                st.rerun()
+
+            t_col1, t_col2 = st.columns(2)
+            with t_col1:
+                with st.expander("🔄 타사대체출고 이력 보기", expanded=False):
+                    tr = inv.get("transfers", [])
+                    if tr:
+                        st.dataframe(pd.DataFrame(tr), use_container_width=True, hide_index=True)
+                    else:
+                        st.caption("기록 없음")
+
+            with t_col2:
+                with st.expander("🏦 키움 해외 연도별 입출금(현금흐름) 보기", expanded=False):
+                    kwcf = inv.get("kiwoomCf", [])
+                    if kwcf:
+                        st.dataframe(pd.DataFrame(kwcf), use_container_width=True, hide_index=True)
+                    else:
+                        st.caption("기록 없음")
+
+            st.divider()
+            st.markdown("#### 📌 포트폴리오 · CFD 운용 원칙 메모")
+            note_in = st.text_area("운용 메모", value=inv.get("strategyNote", ""), height=160, label_visibility="collapsed")
+            if st.button("💾 운용 메모 시트 저장", type="primary", key="save_strat_note"):
+                inv["strategyNote"] = note_in
+                _save_asset_full(data, "운용 원칙 메모가 구글 시트에 저장되었습니다.")
+                st.rerun()
+
+    # ==========================================================================
+    # TAB 5: 💳 소비 (9카드 실적 관리)
+    # ==========================================================================
     with tab_spend:
-        cards = _load_spend()
         total_spend = sum(int(c.get("amount", 0) or 0) for c in cards)
         total_goal = sum(int(c.get("goal", 0) or 0) for c in cards if not c.get("noMin"))
 
         s1, s2 = st.columns(2)
-        s1.metric("카드 총 결제 누적액", f"{total_spend:,}원")
-        s2.metric("실적 조건 카드 목표 합계", f"{total_goal:,}원")
+        s1.metric("카드 총 결제 누적액", _fmt_krw(total_spend))
+        s2.metric("실적 조건 카드 목표 합계", _fmt_krw(total_goal))
 
-        st.caption("각 카드의 이번 달 결제액을 수정한 뒤 **[💳 카드 실적 시트 저장]** 버튼을 누르세요. (GOAT 카드는 무실적 한도형)")
+        # 프리셋 버튼 (현재 / 월말예상 / 전액달성)
+        p1, p2, p3, _ = st.columns([1.2, 1.2, 1.2, 3.4])
+        if p1.button("현재 실적 기준", key="sp_pre_cur", use_container_width=True):
+            for c in cards:
+                if "cur" in c:
+                    c["amount"] = int(c["cur"])
+            _save_spend(cards, "현재 실적 프리셋을 적용했습니다.")
+            st.rerun()
+        if p2.button("월말 예상 기준", key="sp_pre_est", use_container_width=True):
+            for c in cards:
+                if "est" in c:
+                    c["amount"] = int(c["est"])
+            _save_spend(cards, "월말 예상 프리셋을 적용했습니다.")
+            st.rerun()
+        if p3.button("전액 달성 기준", key="sp_pre_full", use_container_width=True):
+            for c in cards:
+                if "full" in c:
+                    c["amount"] = int(c["full"])
+            _save_spend(cards, "전액 달성 프리셋을 적용했습니다.")
+            st.rerun()
+
+        st.caption("각 카드의 이번 달 결제액을 수정한 뒤 **[💳 카드 실적 시트 저장]** 버튼을 누르세요. (GOAT 카드는 무실적 100만원 한도형)")
         with st.form("spend_cards_form"):
             updated_cards = []
             for idx, c in enumerate(cards):
@@ -323,13 +915,3 @@ def render():
             if st.form_submit_button("💳 카드 실적 시트 저장", type="primary", use_container_width=True):
                 _save_spend(updated_cards)
                 st.rerun()
-
-    # ==================== TAB 4: 투자·CFD 전략 메모 ====================
-    with tab_strat:
-        ov = _load_overview()
-        st.markdown("#### 📌 포트폴리오 · CFD 운용 원칙 메모")
-        note_in = st.text_area("운용 메모", value=ov.get("strategyNote", ""), height=220, label_visibility="collapsed")
-        if st.button("💾 운용 메모 시트 저장", type="primary", key="save_strat_note"):
-            ov["strategyNote"] = note_in
-            _save_overview(ov, "운용 원칙 메모가 구글 시트에 저장되었습니다.")
-            st.rerun()
