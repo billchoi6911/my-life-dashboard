@@ -24,6 +24,7 @@ FIN_EMOJI = {
     "volatility": "⚡",
     "holiday": "🏖️",
 }
+VOUCHER_STATUSES = ["예정", "연락필요", "수량확정대기", "일정확정", "교환완료", "취소"]
 
 
 def _now_kst() -> datetime:
@@ -42,6 +43,7 @@ def _default_state() -> dict:
         "students": {str(i): [] for i in range(7)},
         "studentChecks": {},
         "absences": {},  # key: "origDate|origTime|student" -> {origDate, origTime, student, makeupDate, makeupTime, note}
+        "vouchers": [],  # 상품권 교환 일정 목록
         "gemini": {"anchorDate": _today_str(), "anchorTime": "09:00"},
         "blocks": {},
         "updatedAt": 0,
@@ -74,6 +76,8 @@ def _normalize_state(raw: dict | None) -> dict:
         state["gemini"] = {"anchorDate": _today_str(), "anchorTime": "09:00"}
     if not isinstance(state.get("blocks"), dict):
         state["blocks"] = {}
+    if not isinstance(state.get("vouchers"), list):
+        state["vouchers"] = []
     return state
 
 
@@ -289,6 +293,92 @@ def _render_tuition_action_buttons(year: int, item: dict, month: int, cur_status
                     st.rerun()
 
 
+
+# ==================== 상품권 교환 일정 헬퍼 ====================
+def _safe_v_int(val) -> int:
+    try:
+        return max(0, int(round(float(val or 0))))
+    except Exception:
+        return 0
+
+
+def _fmt_voucher_amt(v: dict) -> str:
+    """상품권 교환 건의 신세계/롯데 금액을 읽기 좋은 문자열로 포맷"""
+    ssg_min = _safe_v_int(v.get("ssgAmt", 0))
+    ssg_max = max(ssg_min, _safe_v_int(v.get("ssgMax", ssg_min)))
+    lotte = _safe_v_int(v.get("lotteAmt", 0))
+
+    parts = []
+    if ssg_min > 0 or ssg_max > 0:
+        if ssg_max > ssg_min:
+            parts.append(f"신세계 {ssg_min}~{ssg_max}만")
+        else:
+            parts.append(f"신세계 {ssg_min}만")
+    if lotte > 0:
+        parts.append(f"롯데 {lotte}만")
+    return " + ".join(parts) if parts else "금액 미정"
+
+
+def _fmt_range_man(lo: int, hi: int) -> str:
+    if hi > lo:
+        return f"{lo:,}~{hi:,}만원"
+    return f"{lo:,}만원"
+
+
+def _calc_voucher_totals(v_list: list[dict]) -> dict:
+    """상품권 목록의 전체/미완료/완료 기준 신세계·롯데 합계 계산"""
+    active = [v for v in v_list if v.get("status") != "취소"]
+    done = [v for v in active if v.get("status") == "교환완료"]
+    pending = [v for v in active if v.get("status") != "교환완료"]
+
+    def _sum_group(grp):
+        s_min = sum(_safe_v_int(x.get("ssgAmt", 0)) for x in grp)
+        s_max = sum(max(_safe_v_int(x.get("ssgAmt", 0)), _safe_v_int(x.get("ssgMax", 0))) for x in grp)
+        l_tot = sum(_safe_v_int(x.get("lotteAmt", 0)) for x in grp)
+        return {
+            "count": len(grp),
+            "ssgMin": s_min,
+            "ssgMax": s_max,
+            "lotte": l_tot,
+            "totalMin": s_min + l_tot,
+            "totalMax": s_max + l_tot,
+        }
+
+    return {
+        "all": _sum_group(active),
+        "pending": _sum_group(pending),
+        "done": _sum_group(done),
+    }
+
+
+def _voucher_default_month(vouchers: list[dict], today_d: date) -> str:
+    """현재월에 상품권 건이 있으면 현재월, 없으면 미완료 건이 있는 가장 가까운 다가오는 월 반환"""
+    cur_ym = today_d.strftime("%Y-%m")
+    months_with_pending = sorted({
+        str(v.get("month") or str(v.get("date", ""))[:7])
+        for v in vouchers
+        if v.get("status") not in ("교환완료", "취소") and (v.get("month") or v.get("date"))
+    })
+    if cur_ym in months_with_pending:
+        return cur_ym
+    upcoming = [m for m in months_with_pending if m >= cur_ym]
+    if upcoming:
+        return upcoming[0]
+    if months_with_pending:
+        return months_with_pending[-1]
+    return cur_ym
+
+
+def _next_ym_str(ym: str) -> str:
+    try:
+        y, m = [int(x) for x in ym.split("-")[:2]]
+        if m == 12:
+            return f"{y + 1:04d}-01"
+        return f"{y:04d}-{m + 1:02d}"
+    except Exception:
+        return _now_kst().strftime("%Y-%m")
+
+
 def _fmt_dday(days: int) -> str:
     if days == 0:
         return "D-Day"
@@ -367,6 +457,7 @@ def _get_events_on_date(
     inc_tuition: bool = False,
     ref_today: date | None = None,
     include_excluded_tuition: bool = False,
+    inc_voucher: bool = True,
 ) -> list[dict]:
     """특정 날짜 d에 표시될 일정(개인·금융·보강·결석·원비납부)을 수집"""
     ds = d.isoformat()
@@ -425,6 +516,26 @@ def _get_events_on_date(
                     "done": False,
                     "tuitionItem": item,
                     "tuitionInfo": info,
+                })
+
+    if inc_voucher:
+        for v in state.get("vouchers", []):
+            if v.get("status") == "취소":
+                continue
+            v_date = str(v.get("date") or "")
+            if v_date == ds:
+                is_done = (v.get("status") == "교환완료")
+                amt_s = _fmt_voucher_amt(v)
+                t_s = f" {v['time']}" if v.get("time") else ""
+                st_s = v.get("status", "예정")
+                memo_s = f" · {v['memo']}" if v.get("memo") else ""
+                ch_s = f"[{v['channel']}] " if v.get("channel") else ""
+                out.append({
+                    "kind": "voucher_done" if is_done else "voucher",
+                    "label": f"{'✅' if is_done else '🎫'} {v.get('partner', '')} {amt_s}",
+                    "detail": f"{ch_s}{st_s}{t_s}{memo_s}",
+                    "done": is_done,
+                    "voucher": v,
                 })
 
     if inc_mk:
@@ -532,6 +643,7 @@ def _render_month_grid_html(
     last3_only: bool,
     tuition_bundle: dict | None = None,
     inc_tuition: bool = True,
+    inc_voucher: bool = True,
 ) -> tuple[str, list[date]]:
     """일~토 7열 월간 달력 HTML 생성 및 해당 월 일정이 있는 날짜 목록 반환"""
     first_day = date(year, month, 1)
@@ -573,6 +685,8 @@ def _render_month_grid_html(
     .tag-tuition_due { background: #fef3c7; color: #92400e; border-left: 3px solid #d97706; }
     .tag-tuition_paid { background: #dcfce7; color: #166534; border-left: 3px solid #16a34a; }
     .tag-tuition_excluded { background: #f1f5f9; color: #64748b; border-left: 3px solid #94a3b8; }
+    .tag-voucher { background: #f3e8ff; color: #6b21a8; border-left: 3px solid #9333ea; }
+    .tag-voucher_done { background: #f0fdf4; color: #166534; border-left: 3px solid #22c55e; }
     .mcal-more { font-size: 10px; font-weight: 700; color: #64748b; padding-left: 2px; }
     </style>
     """
@@ -615,6 +729,7 @@ def _render_month_grid_html(
             inc_tuition=inc_tuition,
             ref_today=today_d,
             include_excluded_tuition=False,
+            inc_voucher=inc_voucher,
         )
         if not is_other and evs:
             event_dates_in_month.append(d)
@@ -736,11 +851,17 @@ def render():
         )
 
     tuition_tab_lbl = f"💰 원비 납부 (미납 {len(overdue_list)}건)" if overdue_list else "💰 원비 납부"
+    v_pending_all = [
+        v for v in state.get("vouchers", [])
+        if v.get("status") not in ("교환완료", "취소")
+    ]
+    voucher_tab_lbl = f"🎫 상품권 교환 ({len(v_pending_all)}건)" if v_pending_all else "🎫 상품권 교환"
 
-    tab_today, tab_month, tab_tuition, tab_dday, tab_fin, tab_cfg = st.tabs([
+    tab_today, tab_month, tab_tuition, tab_voucher, tab_dday, tab_fin, tab_cfg = st.tabs([
         "⏰ 오늘",
         "📆 월간 달력",
         tuition_tab_lbl,
+        voucher_tab_lbl,
         f"⏳ D-Day ({len(state['personal'])})",
         f"📈 금융 ({len(state['finance'])})",
         "⚙️ 시간표·데이터 관리",
@@ -785,6 +906,25 @@ def render():
                             ov["year"], it, m_num, info["status"], info["note"],
                             key_prefix="ov_today", show_reset=False,
                         )
+
+        # 🎫 다가오는 상품권 교환 요약 알림 (미완료 건이 있을 때)
+        if v_pending_all:
+            focus_ym = _voucher_default_month(state.get("vouchers", []), today_d)
+            focus_v = [
+                v for v in state.get("vouchers", [])
+                if (v.get("month") or str(v.get("date", ""))[:7]) == focus_ym and v.get("status") not in ("교환완료", "취소")
+            ]
+            if focus_v:
+                vt = _calc_voucher_totals(focus_v)["pending"]
+                ssg_s = _fmt_range_man(vt["ssgMin"], vt["ssgMax"])
+                lot_s = f"{vt['lotte']:,}만원"
+                tot_s = _fmt_range_man(vt["totalMin"], vt["totalMax"])
+                p_names = ", ".join(f"{v.get('partner', '')}({_fmt_voucher_amt(v)})" for v in focus_v[:5])
+                st.info(
+                    f"🎫 **{focus_ym} 상품권 교환 예정 {vt['count']}건 (총 {tot_s})** — "
+                    f"준비 필요: **신세계 {ssg_s}** · **롯데 {lot_s}**  \n"
+                    f"대상: {p_names} *(상세·완료 체크는 [🎫 상품권 교환] 탭에서 관리)*"
+                )
 
         col_l, col_r = st.columns(2)
 
@@ -862,9 +1002,28 @@ def render():
                     if ev.get("date") == sel_str:
                         day_items.append(("finance", ev))
 
-                if not day_items and not makeups_today and not due_on_sel:
+                vouchers_on_sel = [
+                    v for v in state.get("vouchers", [])
+                    if v.get("date") == sel_str and v.get("status") != "취소"
+                ]
+
+                if not day_items and not makeups_today and not due_on_sel and not vouchers_on_sel:
                     st.caption("등록된 일정이 없습니다.")
                 else:
+                    if vouchers_on_sel:
+                        for v_idx, v in enumerate(vouchers_on_sel):
+                            is_vd = (v.get("status") == "교환완료")
+                            t_s = f" {v['time']}" if v.get("time") else ""
+                            amt_s = _fmt_voucher_amt(v)
+                            nv_v = st.checkbox(
+                                f"🎫 [상품권] {v.get('partner', '')} · {amt_s}{t_s} ({v.get('status', '예정')})",
+                                value=is_vd,
+                                key=f"today_v_{sel_str}_{v.get('id', v_idx)}_{wver}",
+                            )
+                            if nv_v != is_vd:
+                                v["status"] = "교환완료" if nv_v else "예정"
+                                _save_state(state, f"'{v.get('partner', '')}' 상품권 상태를 '{v['status']}'(으)로 저장했습니다.")
+                                st.rerun()
                     for _, ab in sorted(makeups_today, key=lambda x: x[1].get("makeupTime", "")):
                         od = ab.get("origDate", "")[5:]
                         st.success(f"🔁 **[보강]** {ab.get('makeupTime', '')} **{ab.get('student', '')}** (원일정 {od} {ab.get('origTime', '')})")
@@ -1114,23 +1273,25 @@ def render():
         m3.button("다음달 ▶", key="mcal_next", on_click=_cb_shift_month, args=(1,), use_container_width=True)
         m4.markdown(f"### {vy}년 {vm}월")
 
-        fc1, fc2, fc3, fc4, fc5, fc6 = st.columns(6)
-        inc_p = fc1.checkbox("내 일정 (D-Day)", value=True, key="mcal_inc_p")
+        fc1, fc2, fc3, fc4, fc5, fc6, fc7 = st.columns(7)
+        inc_p = fc1.checkbox("내 일정", value=True, key="mcal_inc_p")
         inc_f = fc2.checkbox("금융 일정", value=True, key="mcal_inc_f")
         inc_mk = fc3.checkbox("보강·결석", value=True, key="mcal_inc_mk")
-        inc_tui = fc4.checkbox("💰 원비 납부", value=True, key="mcal_inc_tui")
-        hide_vol = fc5.checkbox("야간 변동성 숨김", value=False, key="mcal_hide_vol")
-        last3_only = fc6.checkbox("장기 마감3일만", value=True, key="mcal_last3")
+        inc_tui = fc4.checkbox("💰 원비", value=True, key="mcal_inc_tui")
+        inc_vch = fc5.checkbox("🎫 상품권", value=True, key="mcal_inc_vch")
+        hide_vol = fc6.checkbox("변동성 숨김", value=False, key="mcal_hide_vol")
+        last3_only = fc7.checkbox("마감3일만", value=True, key="mcal_last3")
 
         inspect_d: date = st.session_state["cal_inspect_date"]
         grid_html, ev_dates = _render_month_grid_html(
             state, vy, vm, today_d, inspect_d, inc_p, inc_f, inc_mk, hide_vol, last3_only,
             tuition_bundle=month_tuition,
             inc_tuition=inc_tui,
+            inc_voucher=inc_vch,
         )
         st.markdown(grid_html, unsafe_allow_html=True)
 
-        st.caption("범례: 🚨 원비 미납 · 💰 원비 예정 · ✅ 원비 완료(Y) · 🟣 내 일정 · 🟢 리밸런싱 · 🟡 만기 · 🔴 변동성 · 🔵 보강 · 🚫 결석")
+        st.caption("범례: 🚨 원비 미납 · 💰 원비 예정 · 🎫 상품권 교환 · 🟣 내 일정 · 🟢 리밸런싱 · 🟡 만기 · 🔴 변동성 · 🔵 보강 · 🚫 결석")
 
         # 하단: 선택한 날짜 상세 보기 & 바로 Y/X 처리
         with st.container(border=True):
@@ -1178,11 +1339,12 @@ def render():
                 inc_tuition=inc_tui,
                 ref_today=today_d,
                 include_excluded_tuition=True,
+                inc_voucher=inc_vch,
             )
             if not insp_evs:
                 st.caption("선택한 날짜에 등록된 일정이 없습니다.")
             else:
-                for item in insp_evs:
+                for ev_i, item in enumerate(insp_evs):
                     if item.get("tuitionItem"):
                         t_it = item["tuitionItem"]
                         t_info = item["tuitionInfo"]
@@ -1194,6 +1356,20 @@ def render():
                                 inspect_d.year, t_it, inspect_d.month, t_info["status"], t_info["note"],
                                 key_prefix=f"mcal_det_{inspect_d.isoformat()}", show_reset=True,
                             )
+                    elif item.get("voucher"):
+                        v_obj = item["voucher"]
+                        is_vd = (v_obj.get("status") == "교환완료")
+                        vc1, vc2 = st.columns([4.5, 1.5])
+                        strike = "~~" if is_vd else ""
+                        vc1.markdown(f"• {strike}**{item['label']}**{strike} — *{item['detail']}*")
+                        if vc2.button(
+                            "↩️ 미완료" if is_vd else "✅ 교환완료",
+                            key=f"mcal_v_{inspect_d.isoformat()}_{v_obj.get('id', ev_i)}",
+                            use_container_width=True,
+                        ):
+                            v_obj["status"] = "예정" if is_vd else "교환완료"
+                            _save_state(state, f"'{v_obj.get('partner', '')}' 상품권 상태를 저장했습니다.")
+                            st.rerun()
                     else:
                         strike = "~~" if item.get("done") else ""
                         det = f" — *{item['detail']}*" if item.get("detail") else ""
@@ -1288,7 +1464,214 @@ def render():
                                 key_prefix="tab_tui", show_reset=True,
                             )
 
-    # ==================== TAB 4: D-Day ====================
+    # ==================== TAB 4: 🎫 상품권 교환 ====================
+    with tab_voucher:
+        vouchers = state.setdefault("vouchers", [])
+        def_ym = _voucher_default_month(vouchers, today_d)
+
+        # 선택 가능한 연월 목록 구성 (기존 등록 월 + 현재월 + 다음달 + 다다음달)
+        ym_set = {
+            today_d.strftime("%Y-%m"),
+            _next_ym_str(today_d.strftime("%Y-%m")),
+            _next_ym_str(_next_ym_str(today_d.strftime("%Y-%m"))),
+            def_ym,
+        }
+        for v in vouchers:
+            m_s = str(v.get("month") or str(v.get("date", ""))[:7]).strip()
+            if len(m_s) == 7 and "-" in m_s:
+                ym_set.add(m_s)
+        ym_opts = sorted(ym_set)
+        def_idx = ym_opts.index(def_ym) if def_ym in ym_opts else 0
+
+        vf1, vf2, vf3 = st.columns([1.8, 2.7, 1.8])
+        sel_v_ym = vf1.selectbox("교환 월 선택", ym_opts, index=def_idx, key="vch_sel_ym")
+        v_filter = vf2.radio("상태 필터", ["미완료만", "전체", "교환완료"], horizontal=True, index=0, key="vch_filter")
+        with vf3:
+            st.write("")
+            next_m_str = _next_ym_str(sel_v_ym)
+            if st.button(f"🔁 {next_m_str}로 복사", key="vch_copy_next", use_container_width=True, help="현재 월의 거래처 목록을 다음 달 1일 예정으로 일괄 복사합니다."):
+                cur_m_items = [
+                    v for v in vouchers
+                    if (v.get("month") or str(v.get("date", ""))[:7]) == sel_v_ym and v.get("status") != "취소"
+                ]
+                existing_next_partners = {
+                    str(v.get("partner", "")).strip()
+                    for v in vouchers
+                    if (v.get("month") or str(v.get("date", ""))[:7]) == next_m_str
+                }
+                added = 0
+                base_ts = int(time.time() * 1000)
+                for idx_c, v in enumerate(cur_m_items):
+                    p_name = str(v.get("partner", "")).strip()
+                    if p_name and p_name not in existing_next_partners:
+                        vouchers.append({
+                            "id": f"v-{base_ts}-{idx_c}",
+                            "month": next_m_str,
+                            "date": f"{next_m_str}-01",
+                            "time": v.get("time", ""),
+                            "partner": p_name,
+                            "channel": v.get("channel", ""),
+                            "ssgAmt": _safe_v_int(v.get("ssgAmt", 0)),
+                            "ssgMax": _safe_v_int(v.get("ssgMax", 0)),
+                            "lotteAmt": _safe_v_int(v.get("lotteAmt", 0)),
+                            "status": "연락필요",
+                            "memo": v.get("memo", ""),
+                        })
+                        added += 1
+                if added > 0:
+                    _save_state(state, f"{next_m_str} 상품권 교환 {added}건을 생성했습니다.")
+                    st.rerun()
+                else:
+                    st.toast(f"{next_m_str}에 이미 모두 등록되어 있거나 복사할 내역이 없습니다.")
+
+        month_v = [
+            v for v in vouchers
+            if (v.get("month") or str(v.get("date", ""))[:7]) == sel_v_ym
+        ]
+        vtots = _calc_voucher_totals(month_v)
+
+        vk1, vk2, vk3, vk4 = st.columns(4)
+        vk1.metric(
+            f"🎫 {sel_v_ym} 총 예정",
+            f"{vtots['all']['count']}건",
+            _fmt_range_man(vtots["all"]["totalMin"], vtots["all"]["totalMax"]),
+        )
+        vk2.metric(
+            "🟡 신세계 준비 (미완료)",
+            _fmt_range_man(vtots["pending"]["ssgMin"], vtots["pending"]["ssgMax"]),
+            f"전체 {_fmt_range_man(vtots['all']['ssgMin'], vtots['all']['ssgMax'])}",
+        )
+        vk3.metric(
+            "🔴 롯데 준비 (미완료)",
+            f"{vtots['pending']['lotte']:,}만원",
+            f"전체 {vtots['all']['lotte']:,}만원",
+        )
+        vk4.metric(
+            "✅ 교환 완료",
+            f"{vtots['done']['count']}/{vtots['all']['count']}건",
+            _fmt_range_man(vtots["done"]["totalMin"], vtots["done"]["totalMax"]),
+        )
+
+        # 새 상품권 교환 추가 폼
+        with st.expander("➕ 새 상품권 교환 내역 추가", expanded=False):
+            try:
+                y_s, m_s = [int(x) for x in sel_v_ym.split("-")]
+                def_v_date = date(y_s, m_s, 1)
+            except Exception:
+                def_v_date = today_d
+
+            with st.form(f"add_voucher_form_{sel_v_ym}", clear_on_submit=True):
+                c1, c2, c3, c4 = st.columns([2, 1.8, 1.5, 1.2])
+                v_partner = c1.text_input("상대방 (닉네임·이름)")
+                v_channel = c2.text_input("채널", value="서산 엄마들의 모임")
+                v_date = c3.date_input("교환 예정일", value=def_v_date)
+                v_time = c4.text_input("시간 (선택)", placeholder="15:00")
+
+                a1, a2, a3, a4 = st.columns(4)
+                v_ssg_min = a1.number_input("신세계 (만원)", 0, 500, 0, 5)
+                v_ssg_max = a2.number_input("신세계 최대 (범위 시)", 0, 500, 0, 5)
+                v_lotte = a3.number_input("롯데 (만원)", 0, 500, 0, 5)
+                v_status = a4.selectbox("상태", VOUCHER_STATUSES, index=0)
+
+                v_memo = st.text_input("메모 (장소·방식·옵션 등)", placeholder="예: 모바일 30만 / 지류 준비 / 신세계 60+롯데 20 가능")
+                if st.form_submit_button("💾 상품권 교환 저장", type="primary"):
+                    if v_partner.strip():
+                        s_min_i = int(v_ssg_min)
+                        s_max_i = max(s_min_i, int(v_ssg_max)) if int(v_ssg_max) > 0 else s_min_i
+                        vouchers.append({
+                            "id": f"v-{int(time.time()*1000)}",
+                            "month": v_date.strftime("%Y-%m"),
+                            "date": v_date.isoformat(),
+                            "time": v_time.strip(),
+                            "partner": v_partner.strip(),
+                            "channel": v_channel.strip(),
+                            "ssgAmt": s_min_i,
+                            "ssgMax": s_max_i,
+                            "lotteAmt": int(v_lotte),
+                            "status": v_status,
+                            "memo": v_memo.strip(),
+                        })
+                        _save_state(state, f"'{v_partner.strip()}' 상품권 교환 일정을 추가했습니다.")
+                        st.rerun()
+
+        if v_filter == "미완료만":
+            shown_v = [v for v in month_v if v.get("status") not in ("교환완료", "취소")]
+        elif v_filter == "교환완료":
+            shown_v = [v for v in month_v if v.get("status") == "교환완료"]
+        else:
+            shown_v = list(month_v)
+
+        status_rank = {"일정확정": 0, "연락필요": 1, "수량확정대기": 2, "예정": 3, "교환완료": 4, "취소": 5}
+        shown_v.sort(key=lambda x: (status_rank.get(x.get("status", "예정"), 9), x.get("date", ""), x.get("time", ""), x.get("partner", "")))
+
+        if not shown_v:
+            st.info(f"{sel_v_ym}에 표시할 상품권 교환 내역이 없습니다.")
+        else:
+            for idx_v, v in enumerate(shown_v):
+                vid = v.get("id", f"row_{idx_v}")
+                is_done = (v.get("status") == "교환완료")
+                amt_s = _fmt_voucher_amt(v)
+                date_s = v.get("date", "")
+                time_s = f" {v['time']}" if v.get("time") else ""
+                ch_s = f"[{v['channel']}] " if v.get("channel") else ""
+                st_s = v.get("status", "예정")
+                badge_emoji = {"일정확정": "📌", "연락필요": "📞", "수량확정대기": "⏳", "예정": "🎫", "교환완료": "✅", "취소": "❌"}.get(st_s, "🎫")
+
+                with st.container(border=True):
+                    vc1, vc2, vc3, vc4 = st.columns([4.2, 1.1, 1.0, 0.8])
+                    strike = "~~" if is_done else ""
+                    vc1.markdown(f"**{ch_s}{strike}{v.get('partner', '')}{strike}** &nbsp; `{amt_s}` &nbsp; `{badge_emoji} {st_s}`")
+                    vc1.caption(f"📅 {date_s}{time_s}" + (f" · {v['memo']}" if v.get("memo") else ""))
+
+                    if vc2.button(
+                        "↩️ 미완료" if is_done else "✅ 완료",
+                        key=f"vch_done_{vid}_{idx_v}",
+                        type="secondary" if is_done else "primary",
+                        use_container_width=True,
+                    ):
+                        v["status"] = "예정" if is_done else "교환완료"
+                        _save_state(state, f"'{v.get('partner', '')}' → {v['status']} 저장 완료")
+                        st.rerun()
+
+                    with vc3.popover("✏️ 수정", use_container_width=True):
+                        try:
+                            cur_vd = date.fromisoformat(v.get("date", today_d.isoformat()))
+                        except Exception:
+                            cur_vd = today_d
+                        cur_st_idx = VOUCHER_STATUSES.index(st_s) if st_s in VOUCHER_STATUSES else 0
+                        with st.form(f"vch_edit_form_{vid}_{idx_v}_{wver}"):
+                            ep = st.text_input("상대방", value=v.get("partner", ""))
+                            ec = st.text_input("채널", value=v.get("channel", ""))
+                            ed1, ed2 = st.columns(2)
+                            ed = ed1.date_input("교환 날짜", value=cur_vd)
+                            et = ed2.text_input("시간", value=v.get("time", ""))
+                            ea1, ea2, ea3 = st.columns(3)
+                            es_min = ea1.number_input("신세계(만)", 0, 500, _safe_v_int(v.get("ssgAmt", 0)), 5)
+                            es_max = ea2.number_input("신세계최대", 0, 500, _safe_v_int(v.get("ssgMax", 0)), 5)
+                            el_amt = ea3.number_input("롯데(만)", 0, 500, _safe_v_int(v.get("lotteAmt", 0)), 5)
+                            est = st.selectbox("상태", VOUCHER_STATUSES, index=cur_st_idx)
+                            em = st.text_input("메모", value=v.get("memo", ""))
+                            if st.form_submit_button("💾 수정 저장", type="primary", use_container_width=True):
+                                v["partner"] = ep.strip() or v.get("partner", "")
+                                v["channel"] = ec.strip()
+                                v["date"] = ed.isoformat()
+                                v["month"] = ed.strftime("%Y-%m")
+                                v["time"] = et.strip()
+                                v["ssgAmt"] = int(es_min)
+                                v["ssgMax"] = max(int(es_min), int(es_max)) if int(es_max) > 0 else int(es_min)
+                                v["lotteAmt"] = int(el_amt)
+                                v["status"] = est
+                                v["memo"] = em.strip()
+                                _bump_widget_ver()
+                                _save_state(state, f"'{v['partner']}' 상품권 정보를 수정했습니다.")
+                                st.rerun()
+
+                    if vc4.button("🗑️", key=f"vch_del_{vid}_{idx_v}", help="삭제", use_container_width=True):
+                        state["vouchers"] = [x for x in state["vouchers"] if x is not v]
+                        _save_state(state, f"'{v.get('partner', '')}' 상품권 일정을 삭제했습니다.")
+                        st.rerun()
+
+    # ==================== TAB 5: D-Day ====================
     with tab_dday:
         with st.expander("➕ 새 내 일정 (D-Day) 추가", expanded=False):
             with st.form("add_personal_form", clear_on_submit=True):
