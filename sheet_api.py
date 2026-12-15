@@ -119,6 +119,10 @@ def update_cigar_item(
     return bridge_post(payload)
 
 
+def get_cigar_cashflow() -> dict:
+    return bridge_get("get_cigar_cashflow")
+
+
 def seed_cigar_meta(overwrite: bool = False) -> dict:
     return bridge_post({"action": "seed_cigar_meta", "overwrite": bool(overwrite)})
 

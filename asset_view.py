@@ -302,6 +302,123 @@ def _save_spend(cards: list[dict], msg: str = "카드 실적이 구글 시트에
         st.toast("로컬 세션에 저장되었습니다.")
 
 
+def _load_cigar_cashflow(force: bool = False) -> dict:
+    """'시가샵' 구글 시트(매출·매입 탭)에서 실시간 현금흐름 데이터를 조회"""
+    if "asset_cigar_cf" in st.session_state and not force:
+        return st.session_state["asset_cigar_cf"]
+
+    res_obj = {
+        "live": False,
+        "needsUpdate": False,
+        "needsSheetId": False,
+        "error": "",
+    }
+    if sheet_api.is_configured():
+        try:
+            remote = sheet_api.get_cigar_cashflow()
+            if isinstance(remote, dict):
+                if remote.get("configured") is False:
+                    res_obj["needsSheetId"] = True
+                    res_obj["error"] = str(remote.get("error", ""))
+                else:
+                    res_obj.update(remote)
+                    res_obj["live"] = True
+        except Exception as e:
+            err_s = str(e)
+            res_obj["error"] = err_s
+            if "Unknown action" in err_s:
+                res_obj["needsUpdate"] = True
+
+    st.session_state["asset_cigar_cf"] = res_obj
+    return res_obj
+
+
+def _load_cigar_live_inv(force: bool = False) -> dict | None:
+    """'전체재고' 시트에서 실시간 실물 재고 가치·종수·수량·브랜드별 합계를 자동 조회"""
+    if not force and st.session_state.get("cigar_items"):
+        raw_items = st.session_state["cigar_items"]
+        phys = [x for x in raw_items if not x.get("isIncoming") and _safe_int(x.get("qty", 0)) > 0]
+        b_map = {}
+        for x in phys:
+            br = _safe_str(x.get("brand")) or "기타"
+            b_map[br] = b_map.get(br, 0) + _safe_int(x.get("qty", 0)) * _safe_int(x.get("price", 0))
+        top_b = [{"브랜드": k, "금액": v} for k, v in sorted(b_map.items(), key=lambda kv: -kv[1])[:10]]
+        return {
+            "invTotalVal": sum(_safe_int(x.get("qty", 0)) * _safe_int(x.get("price", 0)) for x in phys),
+            "invKinds": len(phys),
+            "invUnits": sum(_safe_int(x.get("qty", 0)) for x in phys),
+            "brands": top_b,
+        }
+
+    if "asset_cigar_live_inv" in st.session_state and not force:
+        return st.session_state["asset_cigar_live_inv"]
+
+    inv_summary = None
+    if sheet_api.is_configured():
+        try:
+            raw_c = sheet_api.get_cigar_inv()
+            phys = [r for r in raw_c if not r.get("isIncoming") and _safe_int(r.get("stock", 0)) > 0]
+            b_map = {}
+            for r in phys:
+                br = _safe_str(r.get("brand")) or "기타"
+                b_map[br] = b_map.get(br, 0) + _safe_int(r.get("stock", 0)) * _safe_int(r.get("price", 0))
+            top_b = [{"브랜드": k, "금액": v} for k, v in sorted(b_map.items(), key=lambda kv: -kv[1])[:10]]
+            inv_summary = {
+                "invTotalVal": sum(_safe_int(r.get("stock", 0)) * _safe_int(r.get("price", 0)) for r in phys),
+                "invKinds": len(phys),
+                "invUnits": sum(_safe_int(r.get("stock", 0)) for r in phys),
+                "brands": top_b,
+            }
+        except Exception:
+            inv_summary = None
+
+    st.session_state["asset_cigar_live_inv"] = inv_summary
+    return inv_summary
+
+
+def _resolve_cigar_view_data(saved_cg: dict, live_cf: dict, live_inv: dict | None) -> dict:
+    """실시간 시트 데이터가 있으면 우선 적용하고, 없으면 저장된 기준값으로 폴백"""
+    is_live_cf = bool(live_cf and live_cf.get("live"))
+    src = live_cf if is_live_cf else (saved_cg or {})
+
+    if live_inv is not None:
+        inv_val = _safe_int(live_inv.get("invTotalVal", 0))
+        inv_kinds = _safe_int(live_inv.get("invKinds", 0))
+        inv_units = _safe_int(live_inv.get("invUnits", 0))
+        inv_src = "실시간 시트 연동"
+        brands = live_inv.get("brands") or (saved_cg.get("brands") or [])
+    else:
+        inv_val = _safe_int((saved_cg or {}).get("invTotalVal", 0))
+        inv_kinds = _safe_int((saved_cg or {}).get("invKinds", 0))
+        inv_units = _safe_int((saved_cg or {}).get("invUnits", 0))
+        inv_src = "저장된 기준값"
+        brands = (saved_cg or {}).get("brands") or []
+
+    return {
+        "isLiveCf": is_live_cf,
+        "isLiveInv": live_inv is not None,
+        "syncedAt": str(live_cf.get("syncedAt", "")) if is_live_cf else "",
+        "currentYear": _safe_int(src.get("currentYear", datetime.now(KST).year), datetime.now(KST).year),
+        "totalRev": _safe_int(src.get("totalRev", 0)),
+        "ytdRev": _safe_int(src.get("ytdRev", 0)),
+        "totalPur": _safe_int(src.get("totalPur", 0)),
+        "ytdPur": _safe_int(src.get("ytdPur", 0)),
+        "months": list(src.get("months") or []),
+        "revSeries": list(src.get("revSeries") or []),
+        "purSeries": list(src.get("purSeries") or []),
+        "cumSeries": list(src.get("cumSeries") or []),
+        "monthly2026": list(src.get("monthly2026") or []),
+        "yearlySummary": list(src.get("yearlySummary") or []),
+        "recentSales": list(src.get("recentSales") or []),
+        "recentPurchases": list(src.get("recentPurchases") or []),
+        "invTotalVal": inv_val,
+        "invKinds": inv_kinds,
+        "invUnits": inv_units,
+        "invSrc": inv_src,
+        "brands": brands,
+    }
+
+
 def _has_history(data: dict) -> bool:
     return bool(
         data["academy"].get("yearly")
@@ -314,6 +431,10 @@ def render():
     data = _load_asset_full()
     books_data = _load_books()
     cards = _load_spend()
+    cigar_cf = _load_cigar_cashflow()
+    cigar_live_inv = _load_cigar_live_inv()
+    cg_view = _resolve_cigar_view_data(data.get("cigar", {}), cigar_cf, cigar_live_inv)
+
     spend_ver = int(st.session_state.get("asset_spend_ver", 0))
     reload_ver = int(st.session_state.get("asset_reload_ver", 0))
 
@@ -325,6 +446,9 @@ def render():
             _load_asset_full(force=True)
             _load_books(force=True)
             _load_spend(force=True)
+            _load_cigar_cashflow(force=True)
+            st.session_state.pop("cigar_items", None)
+            _load_cigar_live_inv(force=True)
             st.rerun()
 
     if not _has_history(data):
@@ -350,18 +474,11 @@ def render():
         acad_2026_m = data["academy"].get("monthly2026", [])
         acad_ytd = sum(_safe_int(r.get("매출", 0)) for r in acad_2026_m)
 
-        cg = data["cigar"]
-        cg_rev = _safe_int(cg.get("totalRev", 0))
-        cg_pur = _safe_int(cg.get("totalPur", 0))
+        cg_rev = cg_view["totalRev"]
+        cg_pur = cg_view["totalPur"]
         cg_net = cg_rev - cg_pur
-
-        live_cigar = st.session_state.get("cigar_items", [])
-        if live_cigar:
-            cg_inv_val = sum(x["qty"] * x["price"] for x in live_cigar if not x.get("isIncoming") and x.get("qty", 0) > 0)
-            cg_inv_src = "실시간 시트 연동"
-        else:
-            cg_inv_val = _safe_int(cg.get("invTotalVal", 0))
-            cg_inv_src = "저장된 기준값"
+        cg_inv_val = cg_view["invTotalVal"]
+        cg_inv_src = cg_view["invSrc"]
 
         book_val = sum(
             _calc_assessed(b.get("listPrice", 0), b.get("grade", "B")) * _safe_int(b.get("qty", 0))
@@ -374,7 +491,8 @@ def render():
 
         k1, k2, k3, k4 = st.columns(4)
         k1.metric("🏫 학원 누적 매출", _fmt_krw(acad_total), f"2026년 {_fmt_krw(acad_ytd)}")
-        k2.metric("🚬 시가샵 누적 매출", _fmt_krw(cg_rev), f"현금순익 {_fmt_sign_krw(cg_net)}")
+        cg_badge = " · 실시간" if cg_view["isLiveCf"] else ""
+        k2.metric(f"🚬 시가샵 누적 매출{cg_badge}", _fmt_krw(cg_rev), f"현금순익 {_fmt_sign_krw(cg_net)}")
         k3.metric("📈 투자 누적 실현손익", _fmt_sign_krw(inv_cum_all), f"현물만 {_fmt_sign_krw(inv_cum_spot)}")
         k4.metric("📦 실물 재고 (교재+시가)", _fmt_krw(book_val + cg_inv_val), f"교재 {_fmt_krw(book_val)} · 시가 {cg_inv_src}")
 
@@ -382,11 +500,11 @@ def render():
         with col_o1:
             with st.container(border=True):
                 st.markdown("**📊 2026년 월별 사업 매출 비교 (학원 vs 시가샵)**")
-                cg_m26 = cg.get("monthly2026", [])
+                cg_m26 = cg_view["monthly2026"]
                 cg_series_map = {
-                    str(m).strip(): _safe_int(cg["revSeries"][idx], 0)
-                    for idx, m in enumerate(cg.get("months") or [])
-                    if idx < len(cg.get("revSeries") or [])
+                    str(m).strip(): _safe_int(cg_view["revSeries"][idx], 0)
+                    for idx, m in enumerate(cg_view["months"])
+                    if idx < len(cg_view["revSeries"])
                 }
                 if acad_2026_m:
                     rows_cmp = []
@@ -658,56 +776,53 @@ def render():
                     st.dataframe(pd.DataFrame(sales), use_container_width=True, hide_index=True)
 
     # ==========================================================================
-    # TAB 3: 🚬 시가샵 (누적 매출·매입·현금흐름·브랜드·시뮬레이터)
+    # TAB 3: 🚬 시가샵 (실시간 매출·매입·현금흐름·브랜드·시뮬레이터)
     # ==========================================================================
     with tab_cigar:
         cg = data["cigar"]
-        live_cigar = st.session_state.get("cigar_items", [])
-        if live_cigar:
-            phys_items = [x for x in live_cigar if not x.get("isIncoming") and x.get("qty", 0) > 0]
-            cur_inv_val = sum(x["qty"] * x["price"] for x in phys_items)
-            cur_inv_kinds = len(phys_items)
-            cur_inv_units = sum(x["qty"] for x in phys_items)
-        else:
-            cur_inv_val = _safe_int(cg.get("invTotalVal", 0))
-            cur_inv_kinds = _safe_int(cg.get("invKinds", 0))
-            cur_inv_units = _safe_int(cg.get("invUnits", 0))
 
-        tot_rev = _safe_int(cg.get("totalRev", 0))
-        ytd_rev = _safe_int(cg.get("ytdRev", 0))
-        tot_pur = _safe_int(cg.get("totalPur", 0))
-        ytd_pur = _safe_int(cg.get("ytdPur", 0))
+        # 실시간 연동 상태 배너
+        if cg_view["isLiveCf"]:
+            sync_t = f" · 동기화 {cg_view['syncedAt']}" if cg_view["syncedAt"] else ""
+            inv_t = " + `전체재고`" if cg_view["isLiveInv"] else ""
+            st.success(f"🟢 **`시가샵` 구글 시트(`매출`·`매입` 탭){inv_t} 실시간 자동 연동 중**{sync_t}")
+        elif cigar_cf.get("needsUpdate"):
+            st.warning(
+                "⚙️ **시가샵 매출·매입 실시간 연동을 위해 Apps Script 업데이트가 필요합니다.** "
+                "새 `readCigarCashflow()` 코드를 붙여넣고 **[배포 → 배포 관리 → 새 버전 배포]** 후 **[🔄 전체 새로고침]**을 눌러 주세요."
+            )
+        elif cigar_cf.get("needsSheetId"):
+            st.warning(
+                "⚙️ **Apps Script 상단의 `CIGAR_SALES_SHEET_ID`에 구글 드라이브 `시가샵` 시트 ID를 입력해 주세요.** "
+                "(입력 후 새 버전 배포하면 실시간 연동됩니다. 현재는 저장된 기준값을 표시 중입니다.)"
+            )
+        elif cigar_cf.get("error"):
+            st.warning(f"시가샵 시트 실시간 조회 오류 (저장된 기준값 표시 중): {cigar_cf['error']}")
+
+        tot_rev = cg_view["totalRev"]
+        ytd_rev = cg_view["ytdRev"]
+        tot_pur = cg_view["totalPur"]
+        ytd_pur = cg_view["ytdPur"]
         cash_net = tot_rev - tot_pur
+        cur_inv_val = cg_view["invTotalVal"]
+        cur_inv_kinds = cg_view["invKinds"]
+        cur_inv_units = cg_view["invUnits"]
+        cur_yr = cg_view["currentYear"]
 
         ck1, ck2, ck3, ck4 = st.columns(4)
-        ck1.metric("누적 총 매출", _fmt_krw(tot_rev), f"올해 {_fmt_krw(ytd_rev)}")
-        ck2.metric("누적 총 매입", _fmt_krw(tot_pur), f"올해 {_fmt_krw(ytd_pur)}")
+        ck1.metric("누적 총 매출", _fmt_krw(tot_rev), f"{cur_yr}년 {_fmt_krw(ytd_rev)}")
+        ck2.metric("누적 총 매입", _fmt_krw(tot_pur), f"{cur_yr}년 {_fmt_krw(ytd_pur)}")
         ck3.metric("누적 순현금흐름", _fmt_sign_krw(cash_net), "매출 - 매입")
-        ck4.metric("실물 재고 가치", _fmt_krw(cur_inv_val), f"{cur_inv_kinds}종 · {cur_inv_units}개")
-
-        if not live_cigar and sheet_api.is_configured():
-            if st.button("🔄 실시간 `전체재고` 시트에서 현재 실물가치 불러오기", key="asset_pull_live_cigar"):
-                try:
-                    raw_c = sheet_api.get_cigar_inv()
-                    phys_v = sum(_safe_int(r.get("stock", 0)) * _safe_int(r.get("price", 0)) for r in raw_c if not r.get("isIncoming") and _safe_int(r.get("stock", 0)) > 0)
-                    phys_k = sum(1 for r in raw_c if not r.get("isIncoming") and _safe_int(r.get("stock", 0)) > 0)
-                    phys_u = sum(_safe_int(r.get("stock", 0)) for r in raw_c if not r.get("isIncoming") and _safe_int(r.get("stock", 0)) > 0)
-                    cg["invTotalVal"] = phys_v
-                    cg["invKinds"] = phys_k
-                    cg["invUnits"] = phys_u
-                    _save_asset_full(data, f"실시간 실물 재고가치({_fmt_krw(phys_v)})를 반영했습니다.")
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"실시간 재고 조회 실패: {e}")
+        ck4.metric("실물 재고 가치", _fmt_krw(cur_inv_val), f"{cur_inv_kinds}종 · {cur_inv_units}개 ({cg_view['invSrc']})")
 
         cc1, cc2 = st.columns(2)
         with cc1:
             with st.container(border=True):
                 st.markdown("**📈 월별 매출 vs 매입 추이**")
-                months = cg.get("months", [])
-                revs = cg.get("revSeries", [])
-                purs = cg.get("purSeries", [])
-                cums = cg.get("cumSeries", [])
+                months = cg_view["months"]
+                revs = cg_view["revSeries"]
+                purs = cg_view["purSeries"]
+                cums = cg_view["cumSeries"]
                 if months:
                     df_cg = pd.DataFrame({
                         "월": months,
@@ -721,10 +836,25 @@ def render():
                 else:
                     st.caption("시가샵 월별 현금흐름 기록이 없습니다.")
 
+            if cg_view["yearlySummary"]:
+                with st.container(border=True):
+                    st.markdown("**📅 연도별 매출 · 매입 · 순현금흐름 요약**")
+                    df_ys = pd.DataFrame([
+                        {
+                            "연도": f"{r.get('year')}년",
+                            "매출": _fmt_krw(r.get("rev", 0)),
+                            "매입": _fmt_krw(r.get("pur", 0)),
+                            "순현금흐름": _fmt_sign_krw(_safe_int(r.get("rev", 0)) - _safe_int(r.get("pur", 0))),
+                        }
+                        for r in cg_view["yearlySummary"]
+                    ])
+                    st.dataframe(df_ys, use_container_width=True, hide_index=True)
+
         with cc2:
             with st.container(border=True):
-                st.markdown("**🏷️ 브랜드별 보유·매출 비중 TOP**")
-                brands = cg.get("brands", [])
+                br_title = "**🏷️ 브랜드별 실물 재고 가치 TOP 10 (실시간)**" if cg_view["isLiveInv"] else "**🏷️ 브랜드별 보유·매출 비중 TOP**"
+                st.markdown(br_title)
+                brands = cg_view["brands"]
                 if brands:
                     df_br = pd.DataFrame(brands)
                     st.bar_chart(df_br.set_index("브랜드")["금액"])
@@ -744,50 +874,81 @@ def render():
                 sm2.metric("최종 순이익", _fmt_sign_krw(sim_net))
                 sm3.metric("누적 ROI", f"{sim_roi:.1f}%")
 
-        # 시가샵 누적 수치 / 월별 내역 수정 (데이터가 비어 있어도 추가 가능)
-        with st.expander("✏️ 시가샵 누적 매출·매입 & 월별 현금흐름 수정", expanded=False):
-            with st.form(f"edit_cigar_totals_{reload_ver}"):
-                e1, e2, e3, e4 = st.columns(4)
-                n_trev = e1.number_input("누적 총 매출", value=tot_rev, step=10000)
-                n_yrev = e2.number_input("올해 매출(YTD)", value=ytd_rev, step=10000)
-                n_tpur = e3.number_input("누적 총 매입", value=tot_pur, step=10000)
-                n_ypur = e4.number_input("올해 매입(YTD)", value=ytd_pur, step=10000)
-                if st.form_submit_button("💾 시가샵 총괄 수치 저장", type="primary"):
-                    cg["totalRev"] = int(n_trev)
-                    cg["ytdRev"] = int(n_yrev)
-                    cg["totalPur"] = int(n_tpur)
-                    cg["ytdPur"] = int(n_ypur)
-                    _save_asset_full(data, "시가샵 누적 매출·매입 수치를 저장했습니다.")
+        # 실시간 최근 매출·매입 상세 내역 (시가샵 시트 연동 시 표시)
+        if cg_view["recentSales"] or cg_view["recentPurchases"]:
+            with st.expander("🧾 최근 매출 · 매입 실시간 내역 (`시가샵` 시트 기준)", expanded=False):
+                rc1, rc2 = st.columns(2)
+                with rc1:
+                    st.markdown("**💵 최근 매출 내역 (최신 20건)**")
+                    if cg_view["recentSales"]:
+                        df_rs = pd.DataFrame([
+                            {"날짜": r.get("date", ""), "매출액": _fmt_krw(r.get("amount", 0))}
+                            for r in cg_view["recentSales"]
+                        ])
+                        st.dataframe(df_rs, use_container_width=True, hide_index=True)
+                    else:
+                        st.caption("매출 내역 없음")
+                with rc2:
+                    st.markdown("**📦 최근 매입 내역 (최신 20건)**")
+                    if cg_view["recentPurchases"]:
+                        df_rp = pd.DataFrame([
+                            {
+                                "날짜": r.get("date", ""),
+                                "금액": _fmt_krw(r.get("amount", 0)),
+                                "매입처": r.get("vendor", ""),
+                                "내역": r.get("note", ""),
+                            }
+                            for r in cg_view["recentPurchases"]
+                        ])
+                        st.dataframe(df_rp, use_container_width=True, hide_index=True)
+                    else:
+                        st.caption("매입 내역 없음")
+
+        # 오프라인/폴백 수동 수정 (실시간 연동이 꺼져 있을 때만 수동 편집 제공)
+        if not cg_view["isLiveCf"]:
+            with st.expander("✏️ 시가샵 누적 매출·매입 & 월별 현금흐름 수동 수정 (폴백용)", expanded=False):
+                with st.form(f"edit_cigar_totals_{reload_ver}"):
+                    e1, e2, e3, e4 = st.columns(4)
+                    n_trev = e1.number_input("누적 총 매출", value=tot_rev, step=10000)
+                    n_yrev = e2.number_input("올해 매출(YTD)", value=ytd_rev, step=10000)
+                    n_tpur = e3.number_input("누적 총 매입", value=tot_pur, step=10000)
+                    n_ypur = e4.number_input("올해 매입(YTD)", value=ytd_pur, step=10000)
+                    if st.form_submit_button("💾 시가샵 총괄 수치 저장", type="primary"):
+                        cg["totalRev"] = int(n_trev)
+                        cg["ytdRev"] = int(n_yrev)
+                        cg["totalPur"] = int(n_tpur)
+                        cg["ytdPur"] = int(n_ypur)
+                        _save_asset_full(data, "시가샵 누적 매출·매입 수치를 저장했습니다.")
+                        st.rerun()
+
+                if cg.get("months"):
+                    df_cg_ed = pd.DataFrame({
+                        "월": cg["months"],
+                        "매출": [_safe_int(cg["revSeries"][i]) if i < len(cg.get("revSeries", [])) else 0 for i in range(len(cg["months"]))],
+                        "매입": [_safe_int(cg["purSeries"][i]) if i < len(cg.get("purSeries", [])) else 0 for i in range(len(cg["months"]))],
+                        "누적현금흐름": [_safe_int(cg["cumSeries"][i]) if i < len(cg.get("cumSeries", [])) else 0 for i in range(len(cg["months"]))],
+                    })
+                else:
+                    df_cg_ed = pd.DataFrame(columns=["월", "매출", "매입", "누적현금흐름"])
+
+                edited_cg = st.data_editor(df_cg_ed, num_rows="dynamic", use_container_width=True, hide_index=True, key=f"ed_cg_cf_{reload_ver}")
+                if st.button("💾 월별 현금흐름 저장", key="save_cg_cf"):
+                    new_months, new_revs, new_purs, new_cums = [], [], [], []
+                    for _, r in edited_cg.iterrows():
+                        ml = _safe_str(r.get("월"))
+                        if not ml:
+                            continue
+                        new_months.append(ml)
+                        new_revs.append(_safe_int(r.get("매출", 0)))
+                        new_purs.append(_safe_int(r.get("매입", 0)))
+                        new_cums.append(_safe_int(r.get("누적현금흐름", 0)))
+                    cg["months"] = new_months
+                    cg["revSeries"] = new_revs
+                    cg["purSeries"] = new_purs
+                    cg["cumSeries"] = new_cums
+                    _sync_cigar_monthly2026_from_series(cg)
+                    _save_asset_full(data, "시가샵 월별 현금흐름을 저장했습니다.")
                     st.rerun()
-
-            if cg.get("months"):
-                df_cg_ed = pd.DataFrame({
-                    "월": cg["months"],
-                    "매출": [_safe_int(cg["revSeries"][i]) if i < len(cg.get("revSeries", [])) else 0 for i in range(len(cg["months"]))],
-                    "매입": [_safe_int(cg["purSeries"][i]) if i < len(cg.get("purSeries", [])) else 0 for i in range(len(cg["months"]))],
-                    "누적현금흐름": [_safe_int(cg["cumSeries"][i]) if i < len(cg.get("cumSeries", [])) else 0 for i in range(len(cg["months"]))],
-                })
-            else:
-                df_cg_ed = pd.DataFrame(columns=["월", "매출", "매입", "누적현금흐름"])
-
-            edited_cg = st.data_editor(df_cg_ed, num_rows="dynamic", use_container_width=True, hide_index=True, key=f"ed_cg_cf_{reload_ver}")
-            if st.button("💾 월별 현금흐름 저장", key="save_cg_cf"):
-                new_months, new_revs, new_purs, new_cums = [], [], [], []
-                for _, r in edited_cg.iterrows():
-                    ml = _safe_str(r.get("월"))
-                    if not ml:
-                        continue
-                    new_months.append(ml)
-                    new_revs.append(_safe_int(r.get("매출", 0)))
-                    new_purs.append(_safe_int(r.get("매입", 0)))
-                    new_cums.append(_safe_int(r.get("누적현금흐름", 0)))
-                cg["months"] = new_months
-                cg["revSeries"] = new_revs
-                cg["purSeries"] = new_purs
-                cg["cumSeries"] = new_cums
-                _sync_cigar_monthly2026_from_series(cg)
-                _save_asset_full(data, "시가샵 월별 현금흐름을 저장했습니다.")
-                st.rerun()
 
     # ==========================================================================
     # TAB 4: 📈 투자 (연도별·월별 · 계좌별 TOP · CFD · 보유종목 · 입출금)
