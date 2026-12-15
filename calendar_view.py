@@ -1,3 +1,5 @@
+import calendar
+import html
 import json
 import time
 from datetime import datetime, date, timedelta, timezone
@@ -15,6 +17,12 @@ FIN_CATS = {
     "maturity": "💰 만기·수수료·세무",
     "volatility": "⚡ 야간 변동성 경보",
     "holiday": "🏖️ 휴장·조기폐장",
+}
+FIN_EMOJI = {
+    "rebalance": "🔄",
+    "maturity": "💰",
+    "volatility": "⚡",
+    "holiday": "🏖️",
 }
 
 
@@ -132,6 +140,235 @@ def _calc_gemini_status(gemini_cfg: dict):
     return cur_start, cur_end, rem_min, pct
 
 
+def _get_events_on_date(
+    state: dict,
+    d: date,
+    inc_p: bool = True,
+    inc_f: bool = True,
+    inc_mk: bool = True,
+    hide_vol: bool = False,
+    last3_only: bool = True,
+) -> list[dict]:
+    """특정 날짜 d에 표시될 일정(개인·금융·보강·결석)을 달력 셀/상세보기용으로 수집"""
+    ds = d.isoformat()
+    ym = d.strftime("%Y-%m")
+    out = []
+
+    if inc_mk:
+        absences = state.get("absences") or {}
+        for ab in sorted(absences.values(), key=lambda x: x.get("makeupTime", "")):
+            if ab.get("makeupDate") == ds:
+                out.append({
+                    "kind": "makeup",
+                    "label": f"🔁 보강 {ab.get('student', '')} ({ab.get('makeupTime', '')})",
+                    "detail": f"원일정 {ab.get('origDate', '')[5:]} {ab.get('origTime', '')}" + (f" · {ab['note']}" if ab.get("note") else ""),
+                    "done": False,
+                })
+        for ab in sorted(absences.values(), key=lambda x: x.get("origTime", "")):
+            if ab.get("origDate") == ds:
+                out.append({
+                    "kind": "absence",
+                    "label": f"🚫 결석 {ab.get('student', '')}",
+                    "detail": f"→ {ab.get('makeupDate', '')[5:]} {ab.get('makeupTime', '')} 보강 예정",
+                    "done": False,
+                })
+
+    if inc_p:
+        for ev in state.get("personal", []):
+            t = ev.get("type", "single")
+            title = ev.get("title", "")
+            if t == "single" and ev.get("date") == ds:
+                out.append({
+                    "kind": "personal",
+                    "label": title,
+                    "detail": f"[{ev.get('category', '일정')}] {ev.get('memo', '')}".strip(),
+                    "done": bool(ev.get("done")),
+                    "ev": ev,
+                })
+            elif t == "period":
+                s_str = ev.get("startDate", "")
+                e_str = ev.get("endDate", "")
+                if s_str and e_str:
+                    try:
+                        sd = date.fromisoformat(s_str)
+                        ed = date.fromisoformat(e_str)
+                        span = (ed - sd).days + 1
+                        if last3_only and span > 5:
+                            de = (ed - d).days
+                            if 0 <= de <= 2:
+                                prefix = "[마감] " if de == 0 else f"[마감 D-{de}] "
+                                out.append({
+                                    "kind": "personal",
+                                    "label": prefix + title,
+                                    "detail": f"[{ev.get('category', '일정')}] {s_str} ~ {e_str}",
+                                    "done": bool(ev.get("done")),
+                                    "ev": ev,
+                                })
+                        elif s_str <= ds <= e_str:
+                            out.append({
+                                "kind": "personal",
+                                "label": title,
+                                "detail": f"[{ev.get('category', '일정')}] {s_str} ~ {e_str}",
+                                "done": bool(ev.get("done")),
+                                "ev": ev,
+                            })
+                    except Exception:
+                        pass
+            elif t == "monthly":
+                sday = int(ev.get("startDay", 1))
+                eday = int(ev.get("endDay", sday))
+                if sday <= d.day <= eday:
+                    done_m = ym in (ev.get("completedMonths") or [])
+                    out.append({
+                        "kind": "personal",
+                        "label": title,
+                        "detail": f"[{ev.get('category', '매월')}] 매월 {sday}~{eday}일",
+                        "done": done_m,
+                        "ev": ev,
+                    })
+
+    if inc_f:
+        for ev in state.get("finance", []):
+            cat = ev.get("category", "maturity")
+            if hide_vol and cat == "volatility":
+                continue
+            if ev.get("date") == ds:
+                emoji = FIN_EMOJI.get(cat, "📈")
+                out.append({
+                    "kind": f"fin_{cat}",
+                    "label": f"{emoji} {ev.get('title', '')}",
+                    "detail": f"{FIN_CATS.get(cat, '금융')} · {ev.get('memo', '')}".strip(" ·"),
+                    "done": False,
+                    "ev": ev,
+                })
+
+    return out
+
+
+def _render_month_grid_html(
+    state: dict,
+    year: int,
+    month: int,
+    today_d: date,
+    inspect_d: date,
+    inc_p: bool,
+    inc_f: bool,
+    inc_mk: bool,
+    hide_vol: bool,
+    last3_only: bool,
+) -> tuple[str, list[date]]:
+    """일~토 7열 월간 달력 HTML 생성 및 해당 월 일정이 있는 날짜 목록 반환"""
+    first_day = date(year, month, 1)
+    # Sunday = 0 .. Saturday = 6
+    first_sun_offset = (first_day.weekday() + 1) % 7
+    grid_start = first_day - timedelta(days=first_sun_offset)
+
+    # Calculate how many weeks are needed (5 or 6 rows)
+    days_in_month = calendar.monthrange(year, month)[1]
+    total_cells = 35 if (first_sun_offset + days_in_month) <= 35 else 42
+
+    css = """
+    <style>
+    .mcal-wrap { width: 100%; border: 1px solid #e2e8f0; border-radius: 14px; overflow: hidden; background: #ffffff; box-shadow: 0 2px 10px rgba(15,23,42,0.04); }
+    .mcal-head { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); background: #f8fafc; border-bottom: 1px solid #e2e8f0; }
+    .mcal-dow { text-align: center; font-size: 12px; font-weight: 700; padding: 9px 4px; color: #475569; }
+    .mcal-dow.sun { color: #dc2626; }
+    .mcal-dow.sat { color: #0284c7; }
+    .mcal-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); }
+    .mcal-cell { min-height: 102px; padding: 6px; border-right: 1px solid #f1f5f9; border-bottom: 1px solid #f1f5f9; background: #ffffff; display: flex; flex-direction: column; gap: 3px; }
+    .mcal-cell:nth-child(7n) { border-right: none; }
+    .mcal-cell.other { background: #f8fafc; opacity: 0.52; }
+    .mcal-cell.today { background: #eff6ff; }
+    .mcal-cell.selected { box-shadow: inset 0 0 0 2px #4f46e5; }
+    .mcal-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 2px; }
+    .mcal-num { font-size: 12px; font-weight: 700; color: #1e293b; width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center; border-radius: 999px; }
+    .mcal-num.sun { color: #dc2626; }
+    .mcal-num.sat { color: #0284c7; }
+    .mcal-num.today-badge { background: #4f46e5; color: #ffffff !important; }
+    .mcal-acad { font-size: 10px; color: #94a3b8; font-weight: 600; }
+    .mcal-tag { font-size: 11px; font-weight: 600; line-height: 1.3; padding: 2px 5px; border-radius: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .mcal-tag.done { text-decoration: line-through; opacity: 0.55; }
+    .tag-personal { background: #eef2ff; color: #3730a3; border-left: 3px solid #6366f1; }
+    .tag-fin_rebalance { background: #ecfdf5; color: #065f46; border-left: 3px solid #10b981; }
+    .tag-fin_maturity { background: #fffbeb; color: #92400e; border-left: 3px solid #f59e0b; }
+    .tag-fin_volatility { background: #fff1f2; color: #9f1239; border-left: 3px solid #f43f5e; }
+    .tag-fin_holiday { background: #f1f5f9; color: #334155; border-left: 3px solid #64748b; }
+    .tag-makeup { background: #e0f2fe; color: #0369a1; border-left: 3px solid #0284c7; }
+    .tag-absence { background: #fef2f2; color: #b91c1c; border-left: 3px solid #ef4444; }
+    .mcal-more { font-size: 10px; font-weight: 700; color: #64748b; padding-left: 2px; }
+    </style>
+    """
+
+    headers = ["일", "월", "화", "수", "목", "금", "토"]
+    head_html = "".join(
+        f'<div class="mcal-dow {"sun" if i == 0 else ("sat" if i == 6 else "")}">{h}</div>'
+        for i, h in enumerate(headers)
+    )
+
+    cells_html = []
+    event_dates_in_month = []
+
+    for i in range(total_cells):
+        d = grid_start + timedelta(days=i)
+        is_other = (d.month != month)
+        is_today = (d == today_d)
+        is_sel = (d == inspect_d)
+        col_idx = i % 7  # 0=Sun, 6=Sat
+
+        cell_cls = ["mcal-cell"]
+        if is_other:
+            cell_cls.append("other")
+        if is_today:
+            cell_cls.append("today")
+        if is_sel:
+            cell_cls.append("selected")
+
+        num_cls = ["mcal-num"]
+        if is_today:
+            num_cls.append("today-badge")
+        elif col_idx == 0:
+            num_cls.append("sun")
+        elif col_idx == 6:
+            num_cls.append("sat")
+
+        evs = _get_events_on_date(state, d, inc_p, inc_f, inc_mk, hide_vol, last3_only)
+        if not is_other and evs:
+            event_dates_in_month.append(d)
+
+        # 학원 수업 시작 시각 간단 표기
+        js_dow = PY_TO_JS_DOW[d.weekday()]
+        acad_b = state.get("academy", {}).get(js_dow, [])
+        acad_hint = f"{acad_b[0]['start']}~" if acad_b else ""
+
+        tags_html = []
+        for item in evs[:3]:
+            kind = item["kind"]
+            done_cls = " done" if item.get("done") else ""
+            safe_lbl = html.escape(item["label"])
+            tags_html.append(f'<div class="mcal-tag tag-{kind}{done_cls}" title="{safe_lbl}">{safe_lbl}</div>')
+        if len(evs) > 3:
+            tags_html.append(f'<div class="mcal-more">+{len(evs) - 3}개 더보기</div>')
+
+        cells_html.append(
+            f'<div class="{" ".join(cell_cls)}">'
+            f'  <div class="mcal-top">'
+            f'    <span class="{" ".join(num_cls)}">{d.day}</span>'
+            f'    <span class="mcal-acad">{html.escape(acad_hint)}</span>'
+            f'  </div>'
+            f'  {"".join(tags_html)}'
+            f'</div>'
+        )
+
+    full_html = (
+        css
+        + '<div class="mcal-wrap">'
+        + f'<div class="mcal-head">{head_html}</div>'
+        + f'<div class="mcal-grid">{"".join(cells_html)}</div>'
+        + '</div>'
+    )
+    return full_html, event_dates_in_month
+
+
 def render():
     state = _load_state()
     now = _now_kst()
@@ -139,6 +376,10 @@ def render():
 
     if "cal_sel_date" not in st.session_state:
         st.session_state["cal_sel_date"] = today_d
+    if "cal_view_ym" not in st.session_state:
+        st.session_state["cal_view_ym"] = (today_d.year, today_d.month)
+    if "cal_inspect_date" not in st.session_state:
+        st.session_state["cal_inspect_date"] = today_d
 
     h1, h2 = st.columns([6, 1.5])
     with h1:
@@ -148,8 +389,9 @@ def render():
             _load_state(force=True)
             st.rerun()
 
-    tab_today, tab_dday, tab_fin, tab_cfg = st.tabs([
+    tab_today, tab_month, tab_dday, tab_fin, tab_cfg = st.tabs([
         "⏰ 오늘",
+        "📆 월간 달력",
         f"⏳ D-Day ({len(state['personal'])})",
         f"📈 금융 ({len(state['finance'])})",
         "⚙️ 시간표·데이터 관리",
@@ -161,7 +403,7 @@ def render():
         sel_str = sel_d.isoformat()
         js_dow = PY_TO_JS_DOW[sel_d.weekday()]
 
-        n1, n2, n3, n4 = st.columns([1, 1, 1, 4])
+        n1, n2, n3, n4, n5 = st.columns([1, 1, 1, 1.6, 3.4])
         if n1.button("◀ 어제", key="cal_prev", use_container_width=True):
             st.session_state["cal_sel_date"] = sel_d - timedelta(days=1)
             st.rerun()
@@ -171,7 +413,11 @@ def render():
         if n3.button("내일 ▶", key="cal_next", use_container_width=True):
             st.session_state["cal_sel_date"] = sel_d + timedelta(days=1)
             st.rerun()
-        with n4:
+        picked_t = n4.date_input("날짜 이동", value=sel_d, label_visibility="collapsed", key="cal_today_picker")
+        if picked_t != sel_d:
+            st.session_state["cal_sel_date"] = picked_t
+            st.rerun()
+        with n5:
             rel = " · 오늘" if sel_d == today_d else ""
             st.markdown(f"#### {sel_d.year}년 {sel_d.month}월 {sel_d.day}일 ({DAY_KO[sel_d.weekday()]}){rel}")
 
@@ -272,13 +518,11 @@ def render():
             absences = state.setdefault("absences", {})
             checks = state.setdefault("studentChecks", {}).setdefault(sel_str, {})
 
-            # 오늘 잡힌 보강 수업 목록
             makeups_for_day = sorted(
                 [(k, ab) for k, ab in absences.items() if ab.get("makeupDate") == sel_str],
                 key=lambda x: x[1].get("makeupTime", ""),
             )
 
-            # 정규 수업에서 결석예정 제외하고 등원 대상 계산
             regular_active = 0
             regular_done = 0
             absent_count = 0
@@ -317,7 +561,6 @@ def render():
 
                 with left_stu:
                     changed_stu = False
-                    # 1) 보강 수업 먼저 표시 (있는 경우)
                     if makeups_for_day:
                         st.markdown("**🔁 오늘 보강 예정 학생**")
                         for ab_key, ab in makeups_for_day:
@@ -342,7 +585,6 @@ def render():
                                 st.rerun()
                         st.divider()
 
-                    # 2) 정규 시간대별 학생 목록 (등원/프린트 + 결석예정 체크)
                     for s in slots:
                         t_str = s.get("time", "")
                         names = s.get("names", [])
@@ -390,7 +632,6 @@ def render():
                         _save_state(state, "출석/프린트 체크가 저장되었습니다.")
                         st.rerun()
 
-                # 우측: 결석예정 체크 시 보강 날짜/시간 입력 패널 + 다가오는 보강 목록
                 with right_mk:
                     pending_key = st.session_state.get("pending_ab_key")
                     pending_meta = st.session_state.get("pending_ab_meta") or {}
@@ -422,7 +663,6 @@ def render():
                                         "makeupTime": mk_time.strip() or pending_meta["origTime"],
                                         "note": mk_note.strip(),
                                     }
-                                    # 원일정 등원 체크가 되어 있었다면 해제
                                     checks.pop(f"{pending_meta['origTime']}|{pending_meta['student']}", None)
                                     st.session_state.pop("pending_ab_key", None)
                                     st.session_state.pop("pending_ab_meta", None)
@@ -454,7 +694,91 @@ def render():
                                         st.session_state["cal_sel_date"] = date.fromisoformat(ab["makeupDate"])
                                         st.rerun()
 
-    # ==================== TAB 2: D-Day ====================
+    # ==================== TAB 2: 월간 달력 ====================
+    with tab_month:
+        vy, vm = st.session_state["cal_view_ym"]
+
+        # 상단 월 이동 바
+        m1, m2, m3, m4 = st.columns([1.2, 1.2, 1.2, 4.4])
+        if m1.button("◀ 이전달", key="mcal_prev", use_container_width=True):
+            ny, nm = (vy - 1, 12) if vm == 1 else (vy, vm - 1)
+            st.session_state["cal_view_ym"] = (ny, nm)
+            st.session_state["cal_inspect_date"] = date(ny, nm, 1)
+            st.rerun()
+        if m2.button("이번달", key="mcal_cur", use_container_width=True):
+            st.session_state["cal_view_ym"] = (today_d.year, today_d.month)
+            st.session_state["cal_inspect_date"] = today_d
+            st.rerun()
+        if m3.button("다음달 ▶", key="mcal_next", use_container_width=True):
+            ny, nm = (vy + 1, 1) if vm == 12 else (vy, vm + 1)
+            st.session_state["cal_view_ym"] = (ny, nm)
+            st.session_state["cal_inspect_date"] = date(ny, nm, 1)
+            st.rerun()
+        m4.markdown(f"### {vy}년 {vm}월")
+
+        # 필터 체크박스 바
+        fc1, fc2, fc3, fc4, fc5 = st.columns(5)
+        inc_p = fc1.checkbox("내 일정 (D-Day)", value=True, key="mcal_inc_p")
+        inc_f = fc2.checkbox("금융 일정", value=True, key="mcal_inc_f")
+        inc_mk = fc3.checkbox("보강·결석", value=True, key="mcal_inc_mk")
+        hide_vol = fc4.checkbox("야간 변동성 숨김", value=False, key="mcal_hide_vol")
+        last3_only = fc5.checkbox("장기일정 마감3일만", value=True, key="mcal_last3")
+
+        inspect_d: date = st.session_state["cal_inspect_date"]
+        grid_html, ev_dates = _render_month_grid_html(
+            state, vy, vm, today_d, inspect_d, inc_p, inc_f, inc_mk, hide_vol, last3_only
+        )
+        st.markdown(grid_html, unsafe_allow_html=True)
+
+        # 범례
+        st.caption("범례: 🟣 내 일정(D-Day) · 🟢 리밸런싱 · 🟡 만기·수수료 · 🔴 야간 변동성 · ⚪ 휴장 · 🔵 보강 · 🚫 결석예정 (우측 상단 시각 = 학원 출근)")
+
+        # 하단: 선택한 날짜 상세 보기 & 바로 이동
+        with st.container(border=True):
+            dc1, dc2, dc3 = st.columns([2.2, 3.8, 2.0])
+            new_insp = dc1.date_input("📌 상세 볼 날짜 선택", value=inspect_d, key="mcal_inspect_picker")
+            if new_insp != inspect_d:
+                st.session_state["cal_inspect_date"] = new_insp
+                st.session_state["cal_view_ym"] = (new_insp.year, new_insp.month)
+                st.rerun()
+
+            if ev_dates:
+                date_opts = [d.isoformat() for d in ev_dates]
+                cur_opt = inspect_d.isoformat() if inspect_d.isoformat() in date_opts else None
+                picked_ev_d = dc2.selectbox(
+                    f"{vm}월 일정 있는 날짜 빠른 선택 ({len(ev_dates)}일)",
+                    options=["선택..."] + date_opts,
+                    index=(date_opts.index(cur_opt) + 1) if cur_opt else 0,
+                    key=f"mcal_quick_day_{vy}_{vm}",
+                )
+                if picked_ev_d != "선택..." and picked_ev_d != inspect_d.isoformat():
+                    st.session_state["cal_inspect_date"] = date.fromisoformat(picked_ev_d)
+                    st.rerun()
+            else:
+                dc2.caption(f"{vm}월에 표시할 일정이 있는 날짜가 없습니다.")
+
+            with dc3:
+                st.write("")
+                if st.button("⏰ 이 날짜 [오늘] 탭에 띄우기", key="mcal_jump_today", use_container_width=True):
+                    st.session_state["cal_sel_date"] = inspect_d
+                    st.toast(f"'{inspect_d.isoformat()}' 날짜로 맞췄습니다. 상단 [⏰ 오늘] 탭을 확인하세요!")
+                    st.rerun()
+
+            insp_dow = PY_TO_JS_DOW[inspect_d.weekday()]
+            insp_acad = state.get("academy", {}).get(insp_dow, [])
+            insp_acad_txt = ", ".join(f"{b['start']}~{b['end']}" for b in insp_acad) if insp_acad else "휴강"
+            st.markdown(f"**{inspect_d.year}년 {inspect_d.month}월 {inspect_d.day}일 ({DAY_KO[inspect_d.weekday()]})** &nbsp;·&nbsp; 🏫 학원: `{insp_acad_txt}`")
+
+            insp_evs = _get_events_on_date(state, inspect_d, inc_p, inc_f, inc_mk, hide_vol, last3_only=False)
+            if not insp_evs:
+                st.caption("선택한 날짜에 등록된 일정이 없습니다.")
+            else:
+                for item in insp_evs:
+                    strike = "~~" if item.get("done") else ""
+                    det = f" — *{item['detail']}*" if item.get("detail") else ""
+                    st.markdown(f"• {strike}**{item['label']}**{strike}{det}")
+
+    # ==================== TAB 3: D-Day ====================
     with tab_dday:
         with st.expander("➕ 새 내 일정 (D-Day) 추가", expanded=False):
             with st.form("add_personal_form", clear_on_submit=True):
@@ -526,7 +850,7 @@ def render():
                         _save_state(state, "일정을 삭제했습니다.")
                         st.rerun()
 
-    # ==================== TAB 3: 금융 ====================
+    # ==================== TAB 4: 금융 ====================
     with tab_fin:
         with st.expander("➕ 새 금융 일정 추가", expanded=False):
             with st.form("add_fin_form", clear_on_submit=True):
@@ -573,7 +897,7 @@ def render():
                         _save_state(state, "금융 일정을 삭제했습니다.")
                         st.rerun()
 
-    # ==================== TAB 4: 설정 (시간표 · 백업/복원) ====================
+    # ==================== TAB 5: 설정 (시간표 · 백업/복원) ====================
     with tab_cfg:
         st.markdown("#### 🏫 요일별 학원 수업 시간 수정")
         st.caption("예: `16:00-21:30` (여러 타임은 쉼표로 구분: `16:00-18:30, 20:00-22:30`)")
