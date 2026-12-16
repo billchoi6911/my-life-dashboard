@@ -188,13 +188,124 @@ def _bump_ver():
     st.session_state["dep_widget_ver"] = int(st.session_state.get("dep_widget_ver", 0)) + 1
 
 
+def _ensure_bundle_loaded(year: int, force: bool = False):
+    """6종 데이터를 Apps Script 통합 번들 API 1회 호출로 일괄 로드."""
+    cache_t = st.session_state.setdefault("cal_tuition_cache", {})
+    all_loaded = (
+        "deposit_config" in st.session_state
+        and "deposit_queue" in st.session_state
+        and "dep_book_requests" in st.session_state
+        and "dep_books_inv" in st.session_state
+        and year in cache_t
+        and "cigar_customers" in st.session_state
+    )
+    if all_loaded and not force:
+        return
+
+    if not sheet_api.is_configured():
+        st.session_state.setdefault("deposit_config", _default_config())
+        st.session_state.setdefault("deposit_queue", [])
+        st.session_state.setdefault("dep_book_requests", [])
+        st.session_state.setdefault("dep_books_inv", [])
+        cache_t.setdefault(year, {"year": year, "exists": False, "items": [], "sheetName": f"납부내역({year})"})
+        st.session_state.setdefault("cigar_customers", {"live": False, "customers": []})
+        return
+
+    try:
+        bundle = sheet_api.get_deposit_bundle(year, force=force)
+        st.session_state["deposit_config"] = _normalize_config(bundle.get("config"))
+        q_raw = bundle.get("queue")
+        st.session_state["deposit_queue"] = [x for x in q_raw if isinstance(x, dict)] if isinstance(q_raw, list) else []
+        br_raw = bundle.get("bookRequests")
+        st.session_state["dep_book_requests"] = [x for x in br_raw if isinstance(x, dict)] if isinstance(br_raw, list) else []
+        st.session_state["dep_books_inv"] = bundle.get("books") or []
+
+        t_res = bundle.get("tuition") or {}
+        cache_t[year] = {
+            "year": year,
+            "exists": bool(t_res.get("exists", False)),
+            "sheetName": t_res.get("sheetName", f"납부내역({year})"),
+            "items": t_res.get("items", []) or [],
+        }
+
+        c_res = bundle.get("cigarCustomers")
+        if isinstance(c_res, dict) and c_res.get("configured") is not False:
+            st.session_state["cigar_customers"] = {"live": True, "customers": c_res.get("customers", []) or []}
+        else:
+            st.session_state.setdefault("cigar_customers", {"live": False, "customers": []})
+
+        if force:
+            _bump_ver()
+    except Exception as e:
+        st.warning(f"입금 자동화 통합 불러오기 실패: {e}")
+        st.session_state.setdefault("deposit_config", _default_config())
+        st.session_state.setdefault("deposit_queue", [])
+        st.session_state.setdefault("dep_book_requests", [])
+        st.session_state.setdefault("dep_books_inv", [])
+        cache_t.setdefault(year, {"year": year, "exists": False, "items": [], "sheetName": f"납부내역({year})"})
+        st.session_state.setdefault("cigar_customers", {"live": False, "customers": []})
+
+
+def _quick_refresh_deposits():
+    """입금 대기함 + 교재 문자 예약만 초고속 1회 조회 (~1초)."""
+    if not sheet_api.is_configured():
+        return
+    try:
+        res = sheet_api.get_deposit_quick()
+        q_raw = res.get("queue")
+        if isinstance(q_raw, list):
+            st.session_state["deposit_queue"] = [x for x in q_raw if isinstance(x, dict)]
+        br_raw = res.get("bookRequests")
+        if isinstance(br_raw, list):
+            st.session_state["dep_book_requests"] = [x for x in br_raw if isinstance(x, dict)]
+        st.toast("⚡ 입금 · 교재 문자 최신 상태 확인 완료!")
+    except Exception as e:
+        st.warning(f"빠른 확인 실패: {e}")
+
+
+def _apply_local_tuition_status(year: int, row_nums: list[int], month: int, status: str):
+    """시트 쓰기 성공 후 불필요한 GET 재호출 없이 로컬 세션 원비 상태만 즉시 갱신."""
+    cache_t = st.session_state.get("cal_tuition_cache") or {}
+    bundle = cache_t.get(year)
+    if not isinstance(bundle, dict):
+        return
+    rset = {int(r) for r in row_nums if r}
+    for it in bundle.get("items") or []:
+        if _safe_int(it.get("rowNum", 0)) in rset:
+            it.setdefault("statuses", {})[str(int(month))] = str(status or "").strip().upper()
+
+
+def _apply_local_book_sale(bk_res: dict, request_id: str = ""):
+    """책 매출·재고 반영 성공 후 로컬 재고 및 문자 예약 상태를 즉시 갱신 (추가 GET 제거)."""
+    inv = st.session_state.get("dep_books_inv")
+    removed = bk_res.get("removedBook") if isinstance(bk_res, dict) else None
+    inv_act = bk_res.get("inventoryAction", "") if isinstance(bk_res, dict) else ""
+    if isinstance(inv, list) and isinstance(removed, dict) and removed.get("title"):
+        t_norm = _norm_str(removed["title"]).lower()
+        t_grade = str(removed.get("grade", "")).strip().upper()[:1]
+        for idx, b in enumerate(inv):
+            if _norm_str(b.get("title", "")).lower() == t_norm and (
+                not t_grade or str(b.get("grade", "")).strip().upper()[:1] == t_grade
+            ):
+                if inv_act == "decremented":
+                    b["qty"] = max(0, _safe_int(b.get("qty", 1)) - 1)
+                elif inv_act == "deleted":
+                    inv.pop(idx)
+                break
+    if request_id and isinstance(st.session_state.get("dep_book_requests"), list):
+        for req in st.session_state["dep_book_requests"]:
+            if str(req.get("id")) == str(request_id):
+                req["status"] = "completed"
+                break
+
+
 def _load_config(force: bool = False) -> dict:
     if "deposit_config" in st.session_state and not force:
         return st.session_state["deposit_config"]
     raw = None
     if sheet_api.is_configured():
         try:
-            raw = sheet_api.get_kv("deposit_config")
+            raw = sheet_api.get_kv("deposit_config", force=force)
         except Exception as e:
             st.warning(f"입금 자동화 설정 불러오기 실패: {e}")
     cfg = _normalize_config(raw)
@@ -223,7 +334,7 @@ def _load_queue(force: bool = False) -> list[dict]:
     queue = []
     if sheet_api.is_configured():
         try:
-            remote = sheet_api.get_kv("deposit_queue")
+            remote = sheet_api.get_kv("deposit_queue", force=force)
             if isinstance(remote, list):
                 queue = [x for x in remote if isinstance(x, dict)]
         except Exception as e:
@@ -251,7 +362,7 @@ def _load_book_requests(force: bool = False) -> list[dict]:
     reqs = []
     if sheet_api.is_configured():
         try:
-            remote = sheet_api.get_kv("book_requests")
+            remote = sheet_api.get_kv("book_requests", force=force)
             if isinstance(remote, list):
                 reqs = [x for x in remote if isinstance(x, dict)]
         except Exception:
@@ -279,7 +390,7 @@ def _load_books_inventory(force: bool = False) -> list[dict]:
     books = []
     if sheet_api.is_configured():
         try:
-            res = sheet_api.get_books()
+            res = sheet_api.get_books(force=force)
             books = res.get("books", []) or []
         except Exception:
             pass
@@ -294,7 +405,7 @@ def _load_tuition_items(year: int, force: bool = False) -> dict:
     bundle = {"year": year, "exists": False, "items": [], "sheetName": f"납부내역({year})"}
     if sheet_api.is_configured():
         try:
-            res = sheet_api.get_tuition(year)
+            res = sheet_api.get_tuition(year, force=force)
             bundle["exists"] = bool(res.get("exists", False))
             bundle["sheetName"] = res.get("sheetName", f"납부내역({year})")
             bundle["items"] = res.get("items", []) or []
@@ -309,7 +420,7 @@ def _load_cigar_customers(force: bool = False) -> list[dict]:
         return (st.session_state["cigar_customers"] or {}).get("customers", []) or []
     if sheet_api.is_configured():
         try:
-            res = sheet_api.get_cigar_customers()
+            res = sheet_api.get_cigar_customers(force=force)
             if isinstance(res, dict) and res.get("configured") is not False:
                 custs = res.get("customers", []) or []
                 st.session_state["cigar_customers"] = {"live": True, "customers": custs}
@@ -422,6 +533,7 @@ def _cb_apply_sms_preset(contact: str, text: str):
 
 def render():
     today_d = _today_kst()
+    _ensure_bundle_loaded(today_d.year, force=False)
     cfg = _load_config()
     queue = _load_queue()
     book_requests = _load_book_requests()
@@ -434,17 +546,28 @@ def render():
         st.session_state["dep_widget_ver"] = 0
     wver = st.session_state["dep_widget_ver"]
 
-    h1, h2 = st.columns([6, 1.5])
+    h1, h2, h3 = st.columns([5.0, 1.4, 1.4])
     with h1:
         st.subheader("📥 입금 · 교재 문자 자동화 (신한 · 우리은행 · 학원 책 시트 연동)")
     with h2:
-        if st.button("🔄 새로고침", key="dep_refresh", use_container_width=True):
-            _load_config(force=True)
-            _load_queue(force=True)
-            _load_book_requests(force=True)
-            _load_books_inventory(force=True)
-            _load_tuition_items(today_d.year, force=True)
-            _load_cigar_customers(force=True)
+        if st.button(
+            "⚡ 빠른 확인",
+            key="dep_quick_refresh",
+            type="primary",
+            help="방금 도착한 입금 알림과 교재 문자 예약만 1초대로 빠르게 불러옵니다.",
+            use_container_width=True,
+        ):
+            _quick_refresh_deposits()
+            st.rerun()
+    with h3:
+        if st.button(
+            "🔄 전체 동기화",
+            key="dep_refresh",
+            help="원비 명단·교재 재고·시가샵 손님·설정까지 1회 통합 호출로 모두 새로고침합니다.",
+            use_container_width=True,
+        ):
+            _ensure_bundle_loaded(today_d.year, force=True)
+            st.toast("☁️ 전체 데이터 동기화 완료!")
             st.rerun()
 
     cur_ym = today_d.strftime("%Y-%m")
@@ -665,8 +788,7 @@ def render():
                                             f" + 📚 책매출 ₩{book_amt:,}"
                                             + (f" ({chosen_bk['title']} 재고삭제)" if chosen_bk else "")
                                         )
-                                        st.session_state.pop("dep_books_inv", None)
-                                        st.session_state.pop("dep_book_requests", None)
+                                        _apply_local_book_sale(bk_res, linked_req_id)
 
                                     dep["status"] = "applied_academy"
                                     dep["matchedStudent"] = chosen_it["name"]
@@ -675,8 +797,8 @@ def render():
                                     dep["matchedMonth"] = int(sel_m)
                                     dep["matchedYear"] = int(dep_year)
                                     dep["appliedNote"] = f"{dep_year}년 {sel_m}월 '{chosen_it['name']}' Y 반영 완료{extra_bk}"
+                                    _apply_local_tuition_status(dep_year, [int(chosen_it["rowNum"])], int(sel_m), "Y")
                                     _save_queue(queue, f"'{chosen_it['name']}' {sel_m}월 학원비(Y) 시트 반영 완료!")
-                                    st.session_state.pop("cal_tuition_cache", None)
                                     st.rerun()
                                 except Exception as e:
                                     st.error(f"학원비 Y 반영 실패: {e}")
@@ -736,9 +858,8 @@ def render():
                                     dep["appliedNote"] = (
                                         f"📚 '책' 탭 {bk_res.get('month', cur_ym)} 매출 +₩{amt:,}{inv_msg}{stu_suffix}"
                                     )
+                                    _apply_local_book_sale(bk_res, linked_req_id)
                                     _save_queue(queue, f"'책' 탭 매출 ₩{amt:,} 반영 완료!")
-                                    st.session_state.pop("dep_books_inv", None)
-                                    st.session_state.pop("dep_book_requests", None)
                                     st.rerun()
                                 except Exception as e:
                                     st.error(f"'책' 탭 매출·재고 반영 실패: {e}")
@@ -908,8 +1029,9 @@ def render():
                         if res.get("ignored"):
                             st.info(f"등록 제외: {res.get('reason')}")
                         else:
-                            st.success(f"✅ '{s_name}' 교재 입금 예약 등록 완료!")
-                            _load_book_requests(force=True)
+                            if isinstance(res.get("item"), dict):
+                                st.session_state.setdefault("dep_book_requests", []).insert(0, res["item"])
+                            st.toast(f"☁️ '{s_name}' 교재 입금 예약 등록 완료!")
                             st.rerun()
                     except Exception as e:
                         st.error(f"예약 등록 실패: {e}")
@@ -942,11 +1064,12 @@ def render():
                             st.warning(f"교재 문자로 인식되지 않았습니다: `{res.get('reason')}`")
                         else:
                             it = res.get("item") or {}
-                            st.success(
-                                f"✅ 예약 등록 완료: {it.get('studentName') or '학생 미상'} · "
-                                f"₩{_safe_int(it.get('amount', 0)):,} · {it.get('matchedBookTitle') or '재고 미지정'}"
+                            if isinstance(it, dict) and it:
+                                st.session_state.setdefault("dep_book_requests", []).insert(0, it)
+                            st.toast(
+                                f"☁️ 예약 등록 완료: {it.get('studentName') or '학생 미상'} · "
+                                f"₩{_safe_int(it.get('amount', 0)):,}"
                             )
-                            _load_book_requests(force=True)
                             st.rerun()
                     except Exception as e:
                         st.error(f"파싱 등록 실패: {e}")
@@ -977,7 +1100,7 @@ def render():
                         use_container_width=True,
                     ):
                         try:
-                            sheet_api.record_book_sale(
+                            bk_res = sheet_api.record_book_sale(
                                 sale_date=today_d.isoformat(),
                                 amount=r_amt_v,
                                 student=r_stu,
@@ -988,8 +1111,7 @@ def render():
                                 request_id=rid,
                                 note="교재 문자 예약 수동 완료",
                             )
-                            _load_book_requests(force=True)
-                            _load_books_inventory(force=True)
+                            _apply_local_book_sale(bk_res, rid)
                             st.toast(f"☁️ '{r_stu}' 교재 매출 ₩{r_amt_v:,} 반영 완료!")
                             st.rerun()
                         except Exception as e:
@@ -1079,8 +1201,13 @@ def render():
                                     st.session_state.pop("dep_book_requests", None)
                                 dep["status"] = "pending"
                                 dep["appliedNote"] = "Y 취소 후 확인 대기로 복구됨"
+                                _apply_local_tuition_status(
+                                    _safe_int(dep.get("matchedYear"), today_d.year),
+                                    undo_rows,
+                                    int(dep["matchedMonth"]),
+                                    "",
+                                )
                                 _save_queue(queue, "시트 Y를 취소하고 확인 대기로 복구했습니다.")
-                                st.session_state.pop("cal_tuition_cache", None)
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"Y 취소 실패: {e}")
@@ -1380,8 +1507,8 @@ def render():
                         st.info(f"자동 무시됨: `{res.get('reason')}`")
                     else:
                         st.success(f"✅ 처리 완료! 상태: `{res.get('status')}` · 분류: `{res.get('category')}`")
-                        _load_queue(force=True)
-                        st.session_state.pop("cal_tuition_cache", None)
+                        if isinstance(res.get("item"), dict):
+                            st.session_state.setdefault("deposit_queue", []).insert(0, res["item"])
                     st.json(res)
                 except Exception as e:
                     st.error(f"전송 실패: {e}")
