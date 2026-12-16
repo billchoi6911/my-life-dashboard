@@ -170,6 +170,46 @@ def sync_books(books: list, sales: list | None = None) -> dict:
     return bridge_post(payload)
 
 
+def record_book_sale(
+    sale_date: str,
+    amount: int,
+    student: str = "",
+    book_title: str = "",
+    book_grade: str = "",
+    book_id: int = 0,
+    remove_from_inventory: bool = True,
+    request_id: str = "",
+    note: str = "",
+) -> dict:
+    return bridge_post({
+        "action": "record_book_sale",
+        "saleDate": str(sale_date or "").strip(),
+        "amount": int(amount or 0),
+        "student": str(student or "").strip(),
+        "bookTitle": str(book_title or "").strip(),
+        "bookGrade": str(book_grade or "").strip().upper(),
+        "bookId": int(book_id or 0),
+        "removeFromInventory": bool(remove_from_inventory),
+        "requestId": str(request_id or "").strip(),
+        "note": str(note or "").strip(),
+    })
+
+
+def undo_book_sale(
+    sale_date: str,
+    amount: int,
+    restore_book: dict | None = None,
+    request_id: str = "",
+) -> dict:
+    return bridge_post({
+        "action": "undo_book_sale",
+        "saleDate": str(sale_date or "").strip(),
+        "amount": int(amount or 0),
+        "restoreBook": restore_book,
+        "requestId": str(request_id or "").strip(),
+    })
+
+
 def get_tuition(year: int) -> dict:
     return bridge_get("get_tuition", {"year": int(year)})
 
@@ -194,6 +234,7 @@ def update_tuition(
         payload["expectedName"] = str(expected_name).strip()
     return bridge_post(payload)
 
+
 def ingest_deposit(bank: str, title: str, text: str, dry_run: bool = False) -> dict:
     return bridge_post({
         "action": "ingest_deposit",
@@ -202,3 +243,34 @@ def ingest_deposit(bank: str, title: str, text: str, dry_run: bool = False) -> d
         "text": str(text or "").strip(),
         "dryRun": bool(dry_run),
     })
+
+
+def ingest_book_sms(
+    contact: str,
+    text: str,
+    phone: str = "",
+    student: str = "",
+    book_title: str = "",
+    book_grade: str = "",
+    book_id: int = 0,
+    amount: int = 0,
+    dry_run: bool = False,
+) -> dict:
+    payload = {
+        "action": "ingest_book_sms",
+        "contact": str(contact or "").strip(),
+        "phone": str(phone or "").strip(),
+        "text": str(text or "").strip(),
+        "dryRun": bool(dry_run),
+    }
+    if student:
+        payload["student"] = str(student).strip()
+    if book_title:
+        payload["bookTitle"] = str(book_title).strip()
+    if book_grade:
+        payload["bookGrade"] = str(book_grade).strip().upper()
+    if book_id:
+        payload["bookId"] = int(book_id)
+    if amount:
+        payload["amount"] = int(amount)
+    return bridge_post(payload)

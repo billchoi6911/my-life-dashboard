@@ -21,7 +21,7 @@ STATUS_META = {
     "pending": ("⏳", "확인 대기"),
     "auto_applied": ("🤖", "학원비 자동 Y 완료"),
     "applied_academy": ("🏫", "학원비 Y 반영"),
-    "applied_book": ("📚", "교재비 확인 완료"),
+    "applied_book": ("📚", "교재 매출·재고 반영"),
     "applied_cigar": ("🚬", "시가샵 매출 반영"),
     "card_logged": ("💳", "카드 정산 자동 기록"),
     "ignored": ("🗑️", "무시됨"),
@@ -36,6 +36,8 @@ CAT_BADGES = {
     "card_settlement": "💳 카드 정산",
     "unknown": "❓ 미분류",
 }
+
+GRADE_RATES = {"A": 0.85, "B": 0.75, "C": 0.65}
 
 
 def _now_kst() -> datetime:
@@ -63,10 +65,17 @@ def _norm_str(val) -> str:
     return re.sub(r"\s+", "", str(val or "").strip())
 
 
+def _book_assessed_price(b: dict) -> int:
+    lp = _safe_int(b.get("listPrice", 0))
+    grade = str(b.get("grade", "B") or "B").strip().upper()[:1]
+    return int(round(lp * GRADE_RATES.get(grade, 0.75)))
+
+
 def _default_config() -> dict:
     return {
         "autoApplyTuition": True,
         "allowComboAutoY": False,
+        "autoApplyBookSale": False,
         "bookMaxAmount": 60000,
         "accounts": [
             {
@@ -83,6 +92,7 @@ def _default_config() -> dict:
             },
         ],
         "payerMap": {},
+        "tuitionOverrides": {},
         "cigarRegulars": [],
         "ignoreSenders": [
             "예금결산이자",
@@ -110,6 +120,8 @@ def _normalize_config(raw) -> dict:
             cfg["autoApplyTuition"] = bool(raw["autoApplyTuition"])
         if "allowComboAutoY" in raw:
             cfg["allowComboAutoY"] = bool(raw["allowComboAutoY"])
+        if "autoApplyBookSale" in raw:
+            cfg["autoApplyBookSale"] = bool(raw["autoApplyBookSale"])
         if "bookMaxAmount" in raw:
             bmax = _safe_int(raw["bookMaxAmount"], 60000)
             if bmax >= 10000:
@@ -147,6 +159,24 @@ def _normalize_config(raw) -> dict:
                 elif isinstance(v, str) and v.strip():
                     pm[ks] = {"studentName": v.strip(), "rawName": v.strip()}
             cfg["payerMap"] = pm
+        if isinstance(raw.get("tuitionOverrides"), dict):
+            ov = {}
+            for k, v in raw["tuitionOverrides"].items():
+                ks = str(k or "").strip()
+                if not ks:
+                    continue
+                if isinstance(v, dict):
+                    amt = _safe_int(v.get("actualAmount", 0))
+                    if amt > 0:
+                        ov[ks] = {
+                            "actualAmount": amt,
+                            "memo": str(v.get("memo", "") or "").strip(),
+                        }
+                else:
+                    amt = _safe_int(v, 0)
+                    if amt > 0:
+                        ov[ks] = {"actualAmount": amt, "memo": ""}
+            cfg["tuitionOverrides"] = ov
         if isinstance(raw.get("cigarRegulars"), list):
             cfg["cigarRegulars"] = list(dict.fromkeys(str(x).strip() for x in raw["cigarRegulars"] if str(x).strip()))
         if isinstance(raw.get("ignoreSenders"), list):
@@ -213,6 +243,48 @@ def _save_queue(queue: list[dict], msg: str | None = None):
             st.error(f"대기함 저장 실패: {e}")
     elif msg:
         st.toast(msg)
+
+
+def _load_book_requests(force: bool = False) -> list[dict]:
+    if "dep_book_requests" in st.session_state and not force:
+        return st.session_state["dep_book_requests"]
+    reqs = []
+    if sheet_api.is_configured():
+        try:
+            remote = sheet_api.get_kv("book_requests")
+            if isinstance(remote, list):
+                reqs = [x for x in remote if isinstance(x, dict)]
+        except Exception:
+            pass
+    st.session_state["dep_book_requests"] = reqs
+    return reqs
+
+
+def _save_book_requests(reqs: list[dict], msg: str | None = None):
+    st.session_state["dep_book_requests"] = reqs
+    if sheet_api.is_configured():
+        try:
+            sheet_api.set_kv("book_requests", reqs[:100])
+            if msg:
+                st.toast(f"☁️ {msg}")
+        except Exception as e:
+            st.error(f"교재 예약 목록 저장 실패: {e}")
+    elif msg:
+        st.toast(msg)
+
+
+def _load_books_inventory(force: bool = False) -> list[dict]:
+    if "dep_books_inv" in st.session_state and not force:
+        return st.session_state["dep_books_inv"]
+    books = []
+    if sheet_api.is_configured():
+        try:
+            res = sheet_api.get_books()
+            books = res.get("books", []) or []
+        except Exception:
+            pass
+    st.session_state["dep_books_inv"] = books
+    return books
 
 
 def _load_tuition_items(year: int, force: bool = False) -> dict:
@@ -301,6 +373,35 @@ def _guess_student_index(dep: dict, tuition_items: list[dict], payer_map: dict, 
     return 0
 
 
+def _guess_book_index(dep: dict, books_inv: list[dict]) -> int:
+    """교재비 입금 건에 가장 적합한 재고 책 드롭다운 인덱스 추론 (0 = 매출만 반영)"""
+    if not books_inv:
+        return 0
+    s_title = _norm_str(dep.get("suggestedBookTitle", ""))
+    s_grade = str(dep.get("suggestedBookGrade", "") or "").strip().upper()
+    s_id = _safe_int(dep.get("suggestedBookId", 0))
+
+    if s_title:
+        for i, b in enumerate(books_inv):
+            if _norm_str(b.get("title", "")) == s_title and (not s_grade or str(b.get("grade", "")).upper() == s_grade):
+                return i + 1
+        for i, b in enumerate(books_inv):
+            if _norm_str(b.get("title", "")) == s_title:
+                return i + 1
+    if s_id:
+        for i, b in enumerate(books_inv):
+            if _safe_int(b.get("id", 0)) == s_id:
+                return i + 1
+
+    # Fallback: exact assessed price match ONLY if unique
+    b_amt = _safe_int(dep.get("bookAmount", 0)) or _safe_int(dep.get("amount", 0))
+    if b_amt > 0:
+        exact_hits = [i + 1 for i, b in enumerate(books_inv) if _book_assessed_price(b) == b_amt]
+        if len(exact_hits) == 1:
+            return exact_hits[0]
+    return 0
+
+
 def _find_matching_customer(sender: str, sender_core: str, customers: list[dict]) -> dict | None:
     cands = [x for x in (_norm_str(sender), _norm_str(sender_core)) if x]
     if not cands:
@@ -314,10 +415,17 @@ def _cb_apply_sim_preset(bank: str, text: str):
     st.session_state["dep_sim_text_in"] = text
 
 
+def _cb_apply_sms_preset(contact: str, text: str):
+    st.session_state["dep_sms_sim_contact"] = contact
+    st.session_state["dep_sms_sim_text"] = text
+
+
 def render():
     today_d = _today_kst()
     cfg = _load_config()
     queue = _load_queue()
+    book_requests = _load_book_requests()
+    books_inv = _load_books_inventory()
     tuition_bundle = _load_tuition_items(today_d.year)
     tuition_items = tuition_bundle.get("items", [])
     cigar_customers = _load_cigar_customers()
@@ -328,17 +436,20 @@ def render():
 
     h1, h2 = st.columns([6, 1.5])
     with h1:
-        st.subheader("📥 입금 알림 자동화 (신한 · 우리은행 실시간 연동)")
+        st.subheader("📥 입금 · 교재 문자 자동화 (신한 · 우리은행 · 학원 책 시트 연동)")
     with h2:
         if st.button("🔄 새로고침", key="dep_refresh", use_container_width=True):
             _load_config(force=True)
             _load_queue(force=True)
+            _load_book_requests(force=True)
+            _load_books_inventory(force=True)
             _load_tuition_items(today_d.year, force=True)
             _load_cigar_customers(force=True)
             st.rerun()
 
     cur_ym = today_d.strftime("%Y-%m")
     pending_list = [x for x in queue if x.get("status", "pending") == "pending"]
+    waiting_book_reqs = [x for x in book_requests if x.get("status", "waiting") == "waiting"]
     auto_this_month = [x for x in queue if x.get("status") == "auto_applied" and str(x.get("date", "")).startswith(cur_ym)]
     sett_this_month = [
         x for x in queue
@@ -349,17 +460,27 @@ def render():
     sett_sum_m = sum(_safe_int(x.get("amount", 0)) for x in sett_this_month)
 
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("⏳ 확인 대기", f"{len(pending_list)}건", f"₩{pending_sum:,}" if pending_sum else "대기 없음")
-    k2.metric("🤖 이번 달 자동 Y 반영", f"{len(auto_this_month)}건", "자동 반영 ON" if cfg.get("autoApplyTuition") else "자동 반영 OFF")
-    k3.metric("💳 이번 달 카드 정산", f"{len(sett_this_month)}건", f"₩{sett_sum_m:,}" if sett_sum_m else "내역 없음")
-    k4.metric("🧠 학습된 입금자 매핑", f"{len(cfg.get('payerMap', {}))}명", f"교재비 기준 ₩{_safe_int(cfg.get('bookMaxAmount', 60000)):,} 미만")
+    k1.metric("⏳ 입금 확인 대기", f"{len(pending_list)}건", f"₩{pending_sum:,}" if pending_sum else "대기 없음")
+    k2.metric("📚 교재 문자 입금대기", f"{len(waiting_book_reqs)}건", f"재고 {len(books_inv)}권")
+    k3.metric("🤖 이번 달 자동 Y 반영", f"{len(auto_this_month)}건", "자동 반영 ON" if cfg.get("autoApplyTuition") else "자동 반영 OFF")
+    k4.metric("💳 이번 달 카드 정산", f"{len(sett_this_month)}건", f"₩{sett_sum_m:,}" if sett_sum_m else "내역 없음")
 
-    tab_pending, tab_log, tab_cfg, tab_guide = st.tabs([
+    tab_pending, tab_book_sms, tab_log, tab_cfg, tab_guide = st.tabs([
         f"⏳ 확인 대기 ({len(pending_list)}건)",
+        f"📚 교재 문자 예약 ({len(waiting_book_reqs)}건)",
         f"✅ 처리 로그 ({len(queue) - len(pending_list)}건)",
         "⚙️ 계좌 · 입금자 매핑 · 규칙",
         "🧪 테스트 & 📱 MacroDroid 설정",
     ])
+
+    stu_labels = ["— 학생 선택 —"] + [
+        f"[{it.get('grade', '-')}] {it['name']} (매월 {it.get('dueDay') or '-'}일 · ₩{_safe_int(it.get('amount', 0)):,})"
+        for it in tuition_items
+    ]
+    book_labels = ["— 매출만 반영 (재고 차감 안 함) —"] + [
+        f"#{b.get('id', i + 1)} [{b.get('grade', 'B')}급] {b.get('title', '')} (산정가 ₩{_book_assessed_price(b):,} · 재고 {b.get('qty', 1)})"
+        for i, b in enumerate(books_inv)
+    ]
 
     # ==========================================================================
     # TAB 1: ⏳ 확인 대기함
@@ -400,11 +521,6 @@ def render():
             if not shown_pending:
                 st.info("선택한 필터 조건에 해당하는 대기 건이 없습니다.")
             else:
-                stu_labels = ["— 학생 선택 —"] + [
-                    f"[{it.get('grade', '-')}] {it['name']} (매월 {it.get('dueDay') or '-'}일 · ₩{_safe_int(it.get('amount', 0)):,})"
-                    for it in tuition_items
-                ]
-
                 for idx, dep in enumerate(shown_pending):
                     did = str(dep.get("id") or f"dep_{idx}")
                     bank = str(dep.get("bank") or "기타")
@@ -419,6 +535,7 @@ def render():
                     cat = dep.get("category", "unknown")
                     cat_badge = CAT_BADGES.get(cat, "❓ 미분류")
                     book_amt = _safe_int(dep.get("bookAmount", 0))
+                    linked_req_id = str(dep.get("linkedBookRequestId") or "")
 
                     try:
                         dep_dt = date.fromisoformat(dep_date)
@@ -441,12 +558,16 @@ def render():
 
                         if dep.get("appliedNote"):
                             st.caption(f"💡 {dep['appliedNote']}")
+                        if dep.get("suggestedBookTitle"):
+                            st.caption(
+                                f"📩 문자/재고 추천 교재: **[{dep.get('suggestedBookGrade', '')}급] {dep['suggestedBookTitle']}**"
+                            )
 
                         with st.expander("원본 알림 문구 보기", expanded=False):
                             st.code(str(dep.get("rawText") or ""), language=None)
 
-                        # --- 액션 영역: 1) 학원비/교재비 | 2) 시가샵 반영 | 3) 무시 ---
-                        a_col1, a_col2, a_col3 = st.columns([3.0, 2.2, 1.3])
+                        # --- 액션 영역: 1) 학원비·교재비 | 2) 시가샵 | 3) 무시 ---
+                        a_col1, a_col2, a_col3 = st.columns([3.2, 2.0, 1.2])
 
                         with a_col1:
                             def_stu_idx = _guess_student_index(dep, tuition_items, cfg.get("payerMap", {}), target_month)
@@ -467,7 +588,28 @@ def render():
                                 label_visibility="collapsed",
                                 key=f"dep_mon_{did}_{wver}",
                             )
-                            b_ac1, b_ac2, b_ac3 = st.columns([1.6, 1.5, 1.5])
+
+                            # 교재비 또는 합산 입금 시 '책' 탭 재고 선택 드롭다운 표시
+                            sel_book_idx = 0
+                            combo_also_book = False
+                            if cat in ("book", "academy_book") or amt < _safe_int(cfg.get("bookMaxAmount", 60000), 60000):
+                                def_bk_idx = _guess_book_index(dep, books_inv)
+                                sel_book_idx = st.selectbox(
+                                    "차감할 교재 선택 ('학원' 시트 '책' 탭)",
+                                    options=list(range(len(book_labels))),
+                                    index=min(def_bk_idx, len(book_labels) - 1),
+                                    format_func=lambda i: book_labels[i],
+                                    label_visibility="collapsed",
+                                    key=f"dep_bk_{did}_{wver}",
+                                )
+                                if cat == "academy_book" and book_amt > 0:
+                                    combo_also_book = st.checkbox(
+                                        f"차액 교재비(₩{book_amt:,})도 '책' 탭 매출·재고에 함께 반영",
+                                        value=True,
+                                        key=f"dep_combo_bk_{did}_{wver}",
+                                    )
+
+                            b_ac1, b_ac2, b_ac3 = st.columns([1.4, 1.6, 1.7])
                             learn_payer = b_ac1.checkbox(
                                 "입금자 기억",
                                 value=True,
@@ -499,13 +641,39 @@ def render():
                                         }
                                         _save_config(cfg, f"'{learn_key}' → '{chosen_it['name']}' 매핑을 학습했습니다.")
 
+                                    extra_bk = ""
+                                    if combo_also_book and book_amt > 0:
+                                        chosen_bk = books_inv[sel_book_idx - 1] if sel_book_idx > 0 else None
+                                        bk_res = sheet_api.record_book_sale(
+                                            sale_date=dep_date,
+                                            amount=book_amt,
+                                            student=chosen_it["name"],
+                                            book_title=chosen_bk["title"] if chosen_bk else "",
+                                            book_grade=chosen_bk["grade"] if chosen_bk else "",
+                                            book_id=int(chosen_bk.get("id", 0)) if chosen_bk else 0,
+                                            remove_from_inventory=bool(chosen_bk),
+                                            request_id=linked_req_id,
+                                            note=f"원비+교재비 합산({sender})",
+                                        )
+                                        dep["appliedBookInfo"] = {
+                                            "saleDate": dep_date,
+                                            "amount": book_amt,
+                                            "removedBook": bk_res.get("removedBook"),
+                                            "requestId": linked_req_id,
+                                        }
+                                        extra_bk = (
+                                            f" + 📚 책매출 ₩{book_amt:,}"
+                                            + (f" ({chosen_bk['title']} 재고삭제)" if chosen_bk else "")
+                                        )
+                                        st.session_state.pop("dep_books_inv", None)
+                                        st.session_state.pop("dep_book_requests", None)
+
                                     dep["status"] = "applied_academy"
                                     dep["matchedStudent"] = chosen_it["name"]
                                     dep["matchedRowNum"] = chosen_it["rowNum"]
                                     dep["matchedRows"] = [int(chosen_it["rowNum"])]
                                     dep["matchedMonth"] = int(sel_m)
                                     dep["matchedYear"] = int(dep_year)
-                                    extra_bk = f" (+교재비 ₩{book_amt:,})" if (cat == "academy_book" and book_amt > 0) else ""
                                     dep["appliedNote"] = f"{dep_year}년 {sel_m}월 '{chosen_it['name']}' Y 반영 완료{extra_bk}"
                                     _save_queue(queue, f"'{chosen_it['name']}' {sel_m}월 학원비(Y) 시트 반영 완료!")
                                     st.session_state.pop("cal_tuition_cache", None)
@@ -514,30 +682,66 @@ def render():
                                     st.error(f"학원비 Y 반영 실패: {e}")
 
                             if b_ac3.button(
-                                "📚 교재비 확인",
+                                "📚 매출+재고 반영",
                                 key=f"dep_ok_book_{did}",
                                 type="primary" if cat == "book" else "secondary",
-                                help="원비(Y)를 건드리지 않고 교재비 입금 확인 완료로 처리합니다.",
+                                help="학원 시트 '책' 탭의 해당 월 매출에 합산하고, 선택한 교재를 재고에서 바로 삭제(또는 수량 -1)합니다.",
                                 use_container_width=True,
                             ):
-                                stu_txt = ""
-                                if sel_stu_idx > 0:
-                                    chosen_it = tuition_items[sel_stu_idx - 1]
-                                    stu_txt = f" ({chosen_it['name']})"
-                                    dep["matchedStudent"] = chosen_it["name"]
-                                    learn_key = sender_core if (sender_core and sender_core != "입금자 미상") else sender
-                                    if learn_payer and learn_key and learn_key != "입금자 미상":
-                                        cfg.setdefault("payerMap", {})[learn_key] = {
-                                            "studentName": chosen_it["name"],
-                                            "rawName": str(chosen_it.get("rawName", chosen_it["name"])),
-                                        }
-                                        _save_config(cfg, f"'{learn_key}' → '{chosen_it['name']}' 매핑을 학습했습니다.")
-                                dep["status"] = "applied_book"
-                                dep["category"] = "book"
-                                dep["bookAmount"] = amt
-                                dep["appliedNote"] = f"📚 교재비 ₩{amt:,} 입금 확인 완료{stu_txt}"
-                                _save_queue(queue, f"교재비 ₩{amt:,} 확인 처리 완료!")
-                                st.rerun()
+                                try:
+                                    stu_name = ""
+                                    if sel_stu_idx > 0:
+                                        chosen_it = tuition_items[sel_stu_idx - 1]
+                                        stu_name = chosen_it["name"]
+                                        dep["matchedStudent"] = stu_name
+                                        learn_key = sender_core if (sender_core and sender_core != "입금자 미상") else sender
+                                        if learn_payer and learn_key and learn_key != "입금자 미상":
+                                            cfg.setdefault("payerMap", {})[learn_key] = {
+                                                "studentName": stu_name,
+                                                "rawName": str(chosen_it.get("rawName", stu_name)),
+                                            }
+                                            _save_config(cfg, f"'{learn_key}' → '{stu_name}' 매핑을 학습했습니다.")
+
+                                    chosen_bk = books_inv[sel_book_idx - 1] if sel_book_idx > 0 else None
+                                    bk_res = sheet_api.record_book_sale(
+                                        sale_date=dep_date,
+                                        amount=amt,
+                                        student=stu_name,
+                                        book_title=chosen_bk["title"] if chosen_bk else "",
+                                        book_grade=chosen_bk["grade"] if chosen_bk else "",
+                                        book_id=int(chosen_bk.get("id", 0)) if chosen_bk else 0,
+                                        remove_from_inventory=bool(chosen_bk),
+                                        request_id=linked_req_id,
+                                        note=f"입금자동화({bank} · {sender})",
+                                    )
+                                    dep["status"] = "applied_book"
+                                    dep["category"] = "book"
+                                    dep["bookAmount"] = amt
+                                    dep["appliedBookInfo"] = {
+                                        "saleDate": dep_date,
+                                        "amount": amt,
+                                        "removedBook": bk_res.get("removedBook"),
+                                        "requestId": linked_req_id,
+                                    }
+                                    inv_msg = (
+                                        f" · '{chosen_bk['title']}' 재고 삭제"
+                                        if bk_res.get("inventoryAction") == "deleted"
+                                        else (
+                                            f" · '{chosen_bk['title']}' 수량 -1"
+                                            if bk_res.get("inventoryAction") == "decremented"
+                                            else " · 매출만 반영"
+                                        )
+                                    )
+                                    stu_suffix = f" ({stu_name})" if stu_name else ""
+                                    dep["appliedNote"] = (
+                                        f"📚 '책' 탭 {bk_res.get('month', cur_ym)} 매출 +₩{amt:,}{inv_msg}{stu_suffix}"
+                                    )
+                                    _save_queue(queue, f"'책' 탭 매출 ₩{amt:,} 반영 완료!")
+                                    st.session_state.pop("dep_books_inv", None)
+                                    st.session_state.pop("dep_book_requests", None)
+                                    st.rerun()
+                                except Exception as e:
+                                    st.error(f"'책' 탭 매출·재고 반영 실패: {e}")
 
                         with a_col2:
                             matched_cust = _find_matching_customer(sender, sender_core, cigar_customers)
@@ -636,7 +840,167 @@ def render():
                                 st.rerun()
 
     # ==========================================================================
-    # TAB 2: ✅ 처리 로그 (자동 Y · 교재비 · 시가샵 · 카드/지역화폐 정산 로그)
+    # TAB 2: 📚 교재 문자 예약 (발신 문자 자동 수신 + 빠른 출고 예약/문자 생성)
+    # ==========================================================================
+    with tab_book_sms:
+        st.caption(
+            "학부모님께 교재비 이체 문자를 보내면 MacroDroid가 자동 파싱해 아래 리스트에 올려둡니다. "
+            "이후 책값이 입금되면 학생·금액이 자동 연결되어 `학원` 시트 **`책` 탭 매출 합산 + 재고 행 삭제**까지 1클릭(또는 자동)으로 처리됩니다."
+        )
+
+        # 빠른 예약 2가지 (① 재고 선택 + 문자 생성 / ② 보낸 문자 복붙)
+        q_col1, q_col2 = st.columns(2)
+        with q_col1:
+            with st.container(border=True):
+                st.markdown("#### 📤 재고 선택 → 문자 문구 생성 + 입금 예약")
+                st.caption("채팅+(RCS)·장문 MMS가 누락될 때 여기서 바로 문구를 복사하고 예약할 수 있습니다.")
+                r_stu_idx = st.selectbox(
+                    "학생 선택",
+                    options=list(range(len(stu_labels))),
+                    format_func=lambda i: stu_labels[i],
+                    key=f"bk_req_stu_{wver}",
+                )
+                r_bk_idx = st.selectbox(
+                    "출고할 교재 선택 ('책' 탭 실시간 재고)",
+                    options=list(range(len(book_labels))),
+                    format_func=lambda i: book_labels[i],
+                    key=f"bk_req_bk_{wver}",
+                )
+                sel_bk_obj = books_inv[r_bk_idx - 1] if r_bk_idx > 0 else None
+                default_bk_price = _book_assessed_price(sel_bk_obj) if sel_bk_obj else 15000
+                r_amt = st.number_input(
+                    "안내할 금액 (원)",
+                    min_value=1000,
+                    max_value=100000,
+                    value=int(default_bk_price),
+                    step=500,
+                    key=f"bk_req_amt_{r_bk_idx}_{wver}",
+                )
+                if r_stu_idx > 0:
+                    s_name = tuition_items[r_stu_idx - 1]["name"]
+                    s_short = s_name[1:] if len(s_name) >= 3 and "(" not in s_name else s_name
+                    b_title_txt = sel_bk_obj["title"] if sel_bk_obj else "교재"
+                    g_note = f" ({sel_bk_obj['grade']}급)" if (sel_bk_obj and sel_bk_obj.get("grade") in ("B", "C")) else ""
+                    gen_sms = f"어머니 {s_short} 오늘부터 [{b_title_txt}]{g_note} 시작합니다. 책 {int(r_amt):,}원 이체 부탁드리겠습니다."
+                    st.code(gen_sms, language=None)
+                else:
+                    gen_sms = ""
+
+                if st.button(
+                    "📌 입금 대기 예약 등록",
+                    type="primary",
+                    disabled=(r_stu_idx == 0),
+                    key="bk_req_add_manual",
+                    use_container_width=True,
+                ):
+                    try:
+                        s_name = tuition_items[r_stu_idx - 1]["name"]
+                        res = sheet_api.ingest_book_sms(
+                            contact=f"{s_name} 모",
+                            text=gen_sms,
+                            student=s_name,
+                            book_title=sel_bk_obj["title"] if sel_bk_obj else "",
+                            book_grade=sel_bk_obj["grade"] if sel_bk_obj else "",
+                            book_id=int(sel_bk_obj.get("id", 0)) if sel_bk_obj else 0,
+                            amount=int(r_amt),
+                            dry_run=False,
+                        )
+                        if res.get("ignored"):
+                            st.info(f"등록 제외: {res.get('reason')}")
+                        else:
+                            st.success(f"✅ '{s_name}' 교재 입금 예약 등록 완료!")
+                            _load_book_requests(force=True)
+                            st.rerun()
+                    except Exception as e:
+                        st.error(f"예약 등록 실패: {e}")
+
+        with q_col2:
+            with st.container(border=True):
+                st.markdown("#### 📋 이미 보낸 문자 붙여넣기 → 자동 파싱 예약")
+                st.caption("휴대폰에서 보낸 문자를 붙여넣으면 학생·교재·금액을 자동 분석해 등록합니다.")
+                p_contact = st.text_input("수신 연락처 이름 (선택)", placeholder="예: 홍길동 모", key=f"bk_paste_c_{wver}")
+                p_text = st.text_area(
+                    "보낸 문자 본문",
+                    height=130,
+                    placeholder="예: 어머니 길동이 오늘부터 오투 1-1 시작합니다. 책 16575원 이체 부탁드립니다",
+                    key=f"bk_paste_t_{wver}",
+                )
+                if st.button(
+                    "🔍 문자 파싱 후 예약 등록",
+                    type="primary",
+                    disabled=(not p_text.strip()),
+                    key="bk_req_add_paste",
+                    use_container_width=True,
+                ):
+                    try:
+                        res = sheet_api.ingest_book_sms(
+                            contact=p_contact.strip(),
+                            text=p_text.strip(),
+                            dry_run=False,
+                        )
+                        if res.get("ignored"):
+                            st.warning(f"교재 문자로 인식되지 않았습니다: `{res.get('reason')}`")
+                        else:
+                            it = res.get("item") or {}
+                            st.success(
+                                f"✅ 예약 등록 완료: {it.get('studentName') or '학생 미상'} · "
+                                f"₩{_safe_int(it.get('amount', 0)):,} · {it.get('matchedBookTitle') or '재고 미지정'}"
+                            )
+                            _load_book_requests(force=True)
+                            st.rerun()
+                    except Exception as e:
+                        st.error(f"파싱 등록 실패: {e}")
+
+        st.markdown("#### ⏳ 입금 대기 중인 교재 예약 목록")
+        if not waiting_book_reqs:
+            st.info("현재 입금 대기 중인 교재 문자 예약이 없습니다.")
+        else:
+            for r_idx, req in enumerate(waiting_book_reqs):
+                rid = str(req.get("id") or f"breq_{r_idx}")
+                r_stu = str(req.get("studentName") or req.get("contact") or "학생 미상")
+                r_amt_v = _safe_int(req.get("amount", 0))
+                r_bk_t = str(req.get("matchedBookTitle") or "")
+                r_bk_g = str(req.get("matchedBookGrade") or "")
+                r_bk_id = _safe_int(req.get("matchedBookId", 0))
+                with st.container(border=True):
+                    rc1, rc2, rc3 = st.columns([4.2, 1.5, 1.0])
+                    bk_badge = f"📚 `[{r_bk_g}급] {r_bk_t}`" if r_bk_t else "📚 `재고 미지정 (입금 시 선택)`"
+                    rc1.markdown(
+                        f"**{r_stu}** &nbsp;·&nbsp; **`₩{r_amt_v:,}`** &nbsp;·&nbsp; {bk_badge}  \n"
+                        f"<small>🕒 {req.get('createdAt', '')} · {str(req.get('rawText', ''))[:80]}</small>",
+                        unsafe_allow_html=True,
+                    )
+                    if rc2.button(
+                        "✅ 즉시 시트 반영",
+                        key=f"breq_done_{rid}",
+                        help="현금·지역화폐 등으로 이미 수령한 경우 지금 바로 '책' 탭 매출 합산 및 재고 삭제를 실행합니다.",
+                        use_container_width=True,
+                    ):
+                        try:
+                            sheet_api.record_book_sale(
+                                sale_date=today_d.isoformat(),
+                                amount=r_amt_v,
+                                student=r_stu,
+                                book_title=r_bk_t,
+                                book_grade=r_bk_g,
+                                book_id=r_bk_id,
+                                remove_from_inventory=bool(r_bk_t),
+                                request_id=rid,
+                                note="교재 문자 예약 수동 완료",
+                            )
+                            _load_book_requests(force=True)
+                            _load_books_inventory(force=True)
+                            st.toast(f"☁️ '{r_stu}' 교재 매출 ₩{r_amt_v:,} 반영 완료!")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"시트 반영 실패: {e}")
+                    if rc3.button("🗑️ 삭제", key=f"breq_del_{rid}", use_container_width=True):
+                        new_reqs = [x for x in book_requests if str(x.get("id")) != rid]
+                        _save_book_requests(new_reqs, "교재 예약을 삭제했습니다.")
+                        st.rerun()
+
+    # ==========================================================================
+    # TAB 3: ✅ 처리 로그 (자동 Y · 교재 매출/재고 · 시가샵 · 카드 정산 로그)
     # ==========================================================================
     with tab_log:
         processed = [x for x in queue if x.get("status", "pending") != "pending"]
@@ -702,6 +1066,17 @@ def render():
                                         status="",
                                         note="",
                                     )
+                                bk_info = dep.get("appliedBookInfo")
+                                if isinstance(bk_info, dict) and _safe_int(bk_info.get("amount", 0)) > 0:
+                                    sheet_api.undo_book_sale(
+                                        sale_date=str(bk_info.get("saleDate") or dep.get("date") or today_d.isoformat()),
+                                        amount=_safe_int(bk_info.get("amount", 0)),
+                                        restore_book=bk_info.get("removedBook"),
+                                        request_id=str(bk_info.get("requestId") or ""),
+                                    )
+                                    dep.pop("appliedBookInfo", None)
+                                    st.session_state.pop("dep_books_inv", None)
+                                    st.session_state.pop("dep_book_requests", None)
                                 dep["status"] = "pending"
                                 dep["appliedNote"] = "Y 취소 후 확인 대기로 복구됨"
                                 _save_queue(queue, "시트 Y를 취소하고 확인 대기로 복구했습니다.")
@@ -709,6 +1084,25 @@ def render():
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"Y 취소 실패: {e}")
+                    elif stt == "applied_book" and isinstance(dep.get("appliedBookInfo"), dict):
+                        if lc2.button("↩️ 책매출 취소", key=f"dep_undo_bk_{did}", use_container_width=True):
+                            try:
+                                bk_info = dep["appliedBookInfo"]
+                                sheet_api.undo_book_sale(
+                                    sale_date=str(bk_info.get("saleDate") or dep.get("date") or today_d.isoformat()),
+                                    amount=_safe_int(bk_info.get("amount", 0)),
+                                    restore_book=bk_info.get("removedBook"),
+                                    request_id=str(bk_info.get("requestId") or ""),
+                                )
+                                dep.pop("appliedBookInfo", None)
+                                dep["status"] = "pending"
+                                dep["appliedNote"] = "'책' 탭 매출·재고 취소 후 확인 대기로 복구됨"
+                                _save_queue(queue, "'책' 탭 매출·재고를 원복하고 대기로 되돌렸습니다.")
+                                st.session_state.pop("dep_books_inv", None)
+                                st.session_state.pop("dep_book_requests", None)
+                                st.rerun()
+                            except Exception as e:
+                                st.error(f"책매출 취소 실패: {e}")
                     else:
                         if lc2.button("↩️ 대기로 복구", key=f"dep_reopen_{did}", use_container_width=True):
                             dep["status"] = "pending"
@@ -717,12 +1111,12 @@ def render():
                             st.rerun()
 
     # ==========================================================================
-    # TAB 3: ⚙️ 계좌 · 입금자 매핑 · 자동 무시 규칙
+    # TAB 4: ⚙️ 계좌 · 입금자 매핑 · 규칙
     # ==========================================================================
     with tab_cfg:
         # 0) 설정 JSON 원클릭 가져오기 / 내보내기 (비공개 시트에 즉시 반영)
-        with st.expander("📤 설정 JSON 원클릭 불러오기 · 📥 백업 (계좌 · 학부모 매핑 · 무시 목록 일괄 적용)", expanded=False):
-            st.caption("내 PC의 `deposit_config_seed.json`을 업로드하면 계좌 규칙·학부모 매핑·시가샵 단골·무시 키워드가 비공개 구글 시트(`통합_DB`)에 한 번에 적용됩니다.")
+        with st.expander("📤 설정 JSON 원클릭 불러오기 · 📥 백업 (계좌 · 학부모 매핑 · 합산예외 · 단골 · 무시 목록 일괄 적용)", expanded=False):
+            st.caption("내 PC의 `deposit_config_seed.json`을 업로드하면 모든 규칙이 비공개 구글 시트(`통합_DB`)에 한 번에 적용됩니다.")
             up_cfg = st.file_uploader("설정 JSON 파일 선택", type=["json"], key=f"dep_cfg_up_{wver}")
             if up_cfg is not None:
                 if st.button("☁️ 설정 JSON 일괄 적용", type="primary", key="dep_cfg_import_btn"):
@@ -742,18 +1136,24 @@ def render():
 
         # 1) 자동 반영 & 교재비 기준 설정
         with st.container(border=True):
-            st.markdown("#### 🤖 학원비 자동 `Y` · 교재비 판정 기준 설정")
+            st.markdown("#### 🤖 학원비 자동 `Y` · 교재비 자동 반영 기준 설정")
             auto_on = st.toggle(
-                "확실한 학원비 입금은 확인 대기 없이 즉시 `납부내역` 시트에 `Y` 자동 입력 (수학+과학 합산 포함)",
+                "확실한 학원비 입금은 확인 대기 없이 즉시 `납부내역` 시트에 `Y` 자동 입력 (수학+과학 · 합산 예외 포함)",
                 value=bool(cfg.get("autoApplyTuition", True)),
                 key=f"dep_auto_y_{wver}",
-                help="입금자명이 학생 1명과 일치하고 원비(또는 복수 과목 합계) 금액이 정확히 맞을 때 자동 반영합니다.",
+                help="입금자명이 학생 1명과 일치하고 원비(또는 복수 과목 합계·합산 예외 금액)가 정확히 맞을 때 자동 반영합니다.",
             )
             combo_on = st.toggle(
                 "원비 + 교재비 합산 입금(차액이 교재비 기준 이내)도 원비 `Y` 자동 입력",
                 value=bool(cfg.get("allowComboAutoY", False)),
                 key=f"dep_combo_y_{wver}",
-                help="OFF 권장: 원비+교재비 합산 입금을 대기함에 띄워 차액을 확인한 뒤 1클릭으로 Y 반영합니다.",
+                help="OFF 권장: 원비+교재비 합산 입금을 대기함에 띄워 차액과 차감할 교재를 확인한 뒤 1클릭으로 동시 반영합니다.",
+            )
+            auto_bk_on = st.toggle(
+                "📚 교재 문자 예약과 학생·금액이 정확히 일치하는 교재비 입금은 `책` 탭 매출·재고까지 즉시 자동 반영",
+                value=bool(cfg.get("autoApplyBookSale", False)),
+                key=f"dep_auto_bk_{wver}",
+                help="처음 며칠은 OFF로 두고 대기함에서 1클릭으로 확인해 보신 뒤, 정확도가 확인되면 ON으로 켜시는 것을 추천합니다.",
             )
             b_col1, b_col2 = st.columns([2.5, 1.5])
             book_max_in = b_col1.number_input(
@@ -771,6 +1171,7 @@ def render():
                 if st.button("💾 기준 저장", type="primary", key="dep_save_rules", use_container_width=True):
                     cfg["autoApplyTuition"] = auto_on
                     cfg["allowComboAutoY"] = combo_on
+                    cfg["autoApplyBookSale"] = auto_bk_on
                     cfg["bookMaxAmount"] = int(book_max_in)
                     _save_config(cfg, "자동 반영 및 교재비 판정 기준을 저장했습니다.")
                     st.rerun()
@@ -779,8 +1180,7 @@ def render():
         with st.container(border=True):
             st.markdown("#### 🏦 은행 · 계좌별 분류 규칙 (우리은행 다계좌 · 신한은행)")
             st.caption(
-                "• **카드 정산 코드(`KB`, `BC`, `현대`, `신한`, `롯데`, `NH`, `하나`, `삼성`)**는 계좌 역할과 무관하게 자동으로 카드 정산 로그로 분리됩니다.  \n"
-                "• 따라서 카드 정산과 학부모 이체가 같이 들어오는 우리은행 계좌도 `academy`로 두면 학부모 이체는 놓치지 않고 정산 건만 깔끔하게 분리됩니다."
+                "• **카드 정산 코드(`KB`, `BC`, `현대`, `신한`, `롯데`, `NH`, `하나`, `삼성`)**는 계좌 역할과 무관하게 자동으로 카드 정산 로그로 분리됩니다."
             )
             acct_df = pd.DataFrame([
                 {
@@ -861,7 +1261,44 @@ def render():
                         _save_config(cfg, f"'{pk}' 매핑을 삭제했습니다.")
                         st.rerun()
 
-        # 3-2) 시가샵 미등록 단골 목록 (손님 탭 미등록 시에도 신한은행 입금 시 자동 시가샵 분류)
+        # 3-2) 학생별 합산 입금 예외 금액 (형제·자매 타학원 합산 등)
+        with st.container(border=True):
+            st.markdown("#### 👨‍👩‍👧 학생별 실입금액 예외 설정 (형제·자매 합산 입금 등)")
+            st.caption(
+                "`납부내역` 시트 원비는 그대로 유지하면서, 실제 입금되는 합산 금액(예: 동생 원비 포함)을 등록하면 "
+                "해당 금액 입금 시 자동 `Y` 반영 및 정산 메모가 함께 기록됩니다."
+            )
+            ov_map = cfg.get("tuitionOverrides", {})
+            ov_rows = [
+                {"학생명": k, "실입금액": _safe_int(v.get("actualAmount", 0)), "정산메모": v.get("memo", "")}
+                for k, v in sorted(ov_map.items())
+            ]
+            ov_df = pd.DataFrame(ov_rows if ov_rows else [{"학생명": "", "실입금액": 0, "정산메모": ""}])
+            ed_ov = st.data_editor(
+                ov_df,
+                num_rows="dynamic",
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "학생명": st.column_config.TextColumn("학생명 (시트 등록 이름)"),
+                    "실입금액": st.column_config.NumberColumn("실입금액 (원)", min_value=0, step=10000),
+                    "정산메모": st.column_config.TextColumn("정산 메모 (로그 표시용)"),
+                },
+                key=f"dep_ed_ov_{wver}",
+            )
+            if st.button("💾 합산 예외 저장", key="dep_save_ov"):
+                new_ov = {}
+                for _, r in ed_ov.iterrows():
+                    sn = "" if pd.isna(r.get("학생명")) else str(r.get("학생명", "")).strip()
+                    amt = _safe_int(r.get("실입금액", 0))
+                    mm = "" if pd.isna(r.get("정산메모")) else str(r.get("정산메모", "")).strip()
+                    if sn and amt > 0:
+                        new_ov[sn] = {"actualAmount": amt, "memo": mm}
+                cfg["tuitionOverrides"] = new_ov
+                _save_config(cfg, f"학생별 실입금액 예외 ({len(new_ov)}건)를 저장했습니다.")
+                st.rerun()
+
+        # 3-3) 시가샵 미등록 단골 목록
         with st.container(border=True):
             st.markdown("#### 🚬 시가샵 단골 이름 목록 (`손님` 탭 외 추가 자동 분류)")
             st.caption(
@@ -887,13 +1324,11 @@ def render():
                 st.rerun()
 
     # ==========================================================================
-    # TAB 4: 🧪 테스트 시뮬레이터 & 📱 MacroDroid 설정 가이드
+    # TAB 5: 🧪 테스트 시뮬레이터 & 📱 MacroDroid 설정 가이드
     # ==========================================================================
     with tab_guide:
         with st.container(border=True):
-            st.markdown("#### 🧪 입금 알림 실시간 테스트 시뮬레이터")
-            st.caption("실제 은행 알림 패턴(금융사 접미어·교재비·카드 정산·시가샵)으로 Apps Script 분류 결과를 즉시 검증해 볼 수 있습니다.")
-
+            st.markdown("#### 🧪 1) 은행 입금 알림 테스트 시뮬레이터")
             if "dep_sim_bank_sel" not in st.session_state:
                 st.session_state["dep_sim_bank_sel"] = "우리은행"
             if "dep_sim_text_in" not in st.session_state:
@@ -911,7 +1346,7 @@ def render():
                 "📚 교재비 샘플",
                 key="sim_p2",
                 on_click=_cb_apply_sim_preset,
-                args=("신한은행", "14,900원 길동 5-2 입출금(0000) 12.16 14:20 잔액 243,170원"),
+                args=("신한은행", "16,575원 길동 입출금(0000) 12.16 14:20 잔액 243,170원"),
                 use_container_width=True,
             )
             pr3.button(
@@ -929,23 +1364,15 @@ def render():
                 use_container_width=True,
             )
 
-            sim_bank = st.selectbox(
-                "은행 선택",
-                ["신한은행", "우리은행", "기타"],
-                key="dep_sim_bank_sel",
-            )
-            sim_text = st.text_area(
-                "알림 본문 (실제 은행 푸시나 문자를 그대로 붙여넣어 테스트 가능)",
-                height=90,
-                key="dep_sim_text_in",
-            )
+            sim_bank = st.selectbox("은행 선택", ["신한은행", "우리은행", "기타"], key="dep_sim_bank_sel")
+            sim_text = st.text_area("알림 본문", height=80, key="dep_sim_text_in")
             sb1, sb2 = st.columns(2)
-            if sb1.button("🔍 파싱만 미리보기 (시트 미저장)", key="dep_sim_dry", use_container_width=True):
+            if sb1.button("🔍 입금 파싱 미리보기", key="dep_sim_dry", use_container_width=True):
                 try:
                     res = sheet_api.ingest_deposit(sim_bank, sim_bank, sim_text, dry_run=True)
                     st.json(res)
                 except Exception as e:
-                    st.error(f"테스트 실패 (Apps Script 최신 배포 여부를 확인하세요): {e}")
+                    st.error(f"테스트 실패: {e}")
             if sb2.button("🚀 실제 대기함에 테스트 전송", type="primary", key="dep_sim_live", use_container_width=True):
                 try:
                     res = sheet_api.ingest_deposit(sim_bank, sim_bank, sim_text, dry_run=False)
@@ -960,15 +1387,57 @@ def render():
                     st.error(f"전송 실패: {e}")
 
         with st.container(border=True):
-            st.markdown("#### 📱 갤럭시 MacroDroid 연동 가이드")
+            st.markdown("#### 🧪 2) 교재 발신 문자 파싱 테스트 시뮬레이터")
+            if "dep_sms_sim_contact" not in st.session_state:
+                st.session_state["dep_sms_sim_contact"] = "홍길동 모"
+            if "dep_sms_sim_text" not in st.session_state:
+                st.session_state["dep_sms_sim_text"] = "어머니 길동이 오늘부터 오투 1-1 시작합니다. 책 16575원 이체 부탁드리겠습니다"
+
+            sp1, sp2 = st.columns(2)
+            sp1.button(
+                "📗 오투 1-1 샘플",
+                key="sms_sim_p1",
+                on_click=_cb_apply_sms_preset,
+                args=("홍길동 모", "어머니 길동이 오늘부터 오투 1-1 시작합니다. 책 16575원 이체 부탁드리겠습니다"),
+                use_container_width=True,
+            )
+            sp2.button(
+                "📘 라이트쎈 B급 샘플",
+                key="sms_sim_p2",
+                on_click=_cb_apply_sms_preset,
+                args=("홍길동 모", "어머니 길동이 라이트쎈 공통수학 1 B급책 13500원 이체 부탁드립니다"),
+                use_container_width=True,
+            )
+            sms_c = st.text_input("수신 연락처 이름", key="dep_sms_sim_contact")
+            sms_t = st.text_area("발신 문자 내용", height=80, key="dep_sms_sim_text")
+            if st.button("🔍 문자 파싱 미리보기 (미저장)", key="dep_sms_sim_dry", use_container_width=True):
+                try:
+                    res = sheet_api.ingest_book_sms(sms_c, sms_t, dry_run=True)
+                    st.json(res)
+                except Exception as e:
+                    st.error(f"테스트 실패 (Apps Script 최신 배포 여부를 확인하세요): {e}")
+
+        with st.container(border=True):
+            st.markdown("#### 📱 갤럭시 MacroDroid 매크로 설정 가이드 (2개)")
             st.markdown(
                 """
+**매크로 1 — 은행 입금 알림 자동 수신**
 1. **발동 (Triggers):** `기기 이벤트` → `알림` → `알림 수신됨`
    * **앱 선택:** `신한 슈퍼SOL`, `우리WON뱅킹`
    * **텍스트 내용:** **`포함`** → `입금`
 2. **동작 (Actions):** `웹 상호작용` → **`HTTP 요청`** (`GET`)
    * **URL:** Apps Script 배포 주소(`/exec`)
-   * **쿼리 매개변수 5개:** `action`=`ingest_deposit`, `token`=`API_TOKEN`, `bank`=`알림 앱 이름`, `title`=`알림 제목`, `text`=`알림 텍스트`
-3. 갤럭시 **설정 → 애플리케이션 → MacroDroid → 배터리 → 제한 없음**으로 설정하면 화면이 꺼져 있어도 안정적으로 동작합니다.
+   * **쿼리 매개변수 5개:** `action`=`ingest_deposit`, `token`=`API_TOKEN`, `bank`=`{not_app_name}`, `title`=`{not_title}`, `text`=`{not_text}`
+
+---
+
+**매크로 2 — 학부모 교재비 발신 문자 자동 예약 (2단계 신규)**
+1. **발동 (Triggers):** `통화/SMS` → **`SMS 전송됨`**
+   * **연락처:** `모든 연락처`
+   * **텍스트 내용:** **`포함`** → `이체` *(원비·일반 문자는 Apps Script가 6만원 미만 + 책/교재 키워드 기준으로 자동 걸러냅니다)*
+2. **동작 (Actions):** `웹 상호작용` → **`HTTP 요청`** (`GET`)
+   * **URL:** 매크로 1과 동일한 Apps Script 배포 주소(`/exec`)
+   * **쿼리 매개변수 5개:** `action`=`ingest_book_sms`, `token`=`API_TOKEN`, `contact`=`{sms_name}` *(매직텍스트: SMS 이름)*, `phone`=`{sms_number}` *(SMS 번호)*, `text`=`{sms_message}` *(SMS 메시지)*
+3. **갤럭시 참고:** 파란 말풍선(채팅+/RCS)이나 장문 MMS가 간혹 누락되는 경우 **`📚 교재 문자 예약`** 탭에서 재고 책 선택 → 문구 복사 & 원클릭 예약을 함께 활용하시면 100% 누락 없이 연동됩니다.
                 """
             )
