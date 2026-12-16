@@ -3,6 +3,7 @@ import html
 import json
 import time
 from datetime import datetime, date, timedelta, timezone
+import pandas as pd
 import streamlit as st
 import sheet_api
 
@@ -25,6 +26,22 @@ FIN_EMOJI = {
     "holiday": "🏖️",
 }
 VOUCHER_STATUSES = ["예정", "연락필요", "수량확정대기", "일정확정", "교환완료", "취소"]
+ROUTINE_CATS = ["루틴", "업무", "식사", "운동", "휴식", "기타"]
+ROUTINE_EMOJI = {
+    "루틴": "🌅",
+    "업무": "💻",
+    "식사": "🍽️",
+    "운동": "🏃",
+    "휴식": "🛋️",
+    "기타": "📌",
+}
+DEFAULT_DAILY_TIMETABLE = [
+    {"id": "dt-1", "start": "08:30", "end": "09:30", "title": "기상 · 모닝 루틴 · 오늘 일정 점검", "cat": "루틴", "memo": ""},
+    {"id": "dt-2", "start": "09:30", "end": "11:30", "title": "오전 집중 작업 (AI · 투자 · 매장 관리)", "cat": "업무", "memo": ""},
+    {"id": "dt-3", "start": "11:30", "end": "13:00", "title": "첫 식사 · 휴식", "cat": "식사", "memo": ""},
+    {"id": "dt-4", "start": "13:00", "end": "15:00", "title": "오후 개인 작업 · 운동 루틴", "cat": "운동", "memo": ""},
+    {"id": "dt-5", "start": "22:30", "end": "23:30", "title": "마감 정리 · 건강/소비 기록", "cat": "루틴", "memo": ""},
+]
 
 
 def _now_kst() -> datetime:
@@ -46,6 +63,9 @@ def _default_state() -> dict:
         "vouchers": [],  # 상품권 교환 일정 목록
         "gemini": {"anchorDate": _today_str(), "anchorTime": "09:00"},
         "blocks": {},
+        "dailyTimetable": [dict(x) for x in DEFAULT_DAILY_TIMETABLE],
+        "routineChecks": {},
+        "academyPrepMin": 30,
         "updatedAt": 0,
     }
 
@@ -78,6 +98,15 @@ def _normalize_state(raw: dict | None) -> dict:
         state["blocks"] = {}
     if not isinstance(state.get("vouchers"), list):
         state["vouchers"] = []
+    if not isinstance(state.get("dailyTimetable"), list):
+        state["dailyTimetable"] = [dict(x) for x in DEFAULT_DAILY_TIMETABLE]
+    if not isinstance(state.get("routineChecks"), dict):
+        state["routineChecks"] = {}
+    try:
+        prep_m = int(state.get("academyPrepMin", 30))
+        state["academyPrepMin"] = max(0, min(180, prep_m))
+    except Exception:
+        state["academyPrepMin"] = 30
     return state
 
 
@@ -311,7 +340,7 @@ def _fmt_voucher_amt(v: dict) -> str:
     parts = []
     if ssg_min > 0 or ssg_max > 0:
         if ssg_max > ssg_min:
-            parts.append(f"신세계 {ssg_min}~{ssg_max}만")
+            parts.append(f"신세계 {ssg_min}–{ssg_max}만")
         else:
             parts.append(f"신세계 {ssg_min}만")
     if lotte > 0:
@@ -321,7 +350,7 @@ def _fmt_voucher_amt(v: dict) -> str:
 
 def _fmt_range_man(lo: int, hi: int) -> str:
     if hi > lo:
-        return f"{lo:,}~{hi:,}만원"
+        return f"{lo:,}–{hi:,}만원"
     return f"{lo:,}만원"
 
 
@@ -810,6 +839,524 @@ def _cb_on_quick_day_change(sb_key: str):
             pass
 
 
+
+# ==================== 학원 시간 자동 감지 & 매일 시간표 헬퍼 ====================
+def _hhmm_to_min(hhmm: str) -> int | None:
+    s = str(hhmm or "").strip()
+    if ":" not in s:
+        return None
+    parts = s.split(":", 1)
+    try:
+        h = int(parts[0].strip())
+        m = int(parts[1].strip())
+        if 0 <= h <= 24 and 0 <= m <= 59:
+            return h * 60 + m
+    except Exception:
+        return None
+    return None
+
+
+def _min_to_hhmm(total_min: int) -> str:
+    m_clamped = max(0, min(24 * 60, int(total_min)))
+    h, m = divmod(m_clamped, 60)
+    return f"{h:02d}:{m:02d}"
+
+
+def _get_academy_window(acad_blocks: list[dict], prep_min: int = 30) -> tuple[int, int] | None:
+    """해당 요일의 학원 체류 시간대(첫 수업 시작 - prep_min ~ 마지막 수업 종료) 반환 (분 단위)"""
+    starts = []
+    ends = []
+    for b in acad_blocks or []:
+        sm = _hhmm_to_min(b.get("start", ""))
+        em = _hhmm_to_min(b.get("end", ""))
+        if sm is not None and em is not None and em > sm:
+            starts.append(sm)
+            ends.append(em)
+    if not starts or not ends:
+        return None
+    win_start = max(0, min(starts) - max(0, int(prep_min)))
+    win_end = max(ends)
+    return win_start, win_end
+
+
+def _is_academy_time(acad_blocks: list[dict], now_dt: datetime, prep_min: int = 30) -> tuple[bool, tuple[int, int] | None]:
+    """현재 시각(KST)이 학원 체류 시간대(수업 30분 전 ~ 마지막 수업 종료)인지 판정"""
+    win = _get_academy_window(acad_blocks, prep_min)
+    if win is None:
+        return False, None
+    now_m = now_dt.hour * 60 + now_dt.minute
+    return (win[0] <= now_m <= win[1]), win
+
+
+def _build_merged_daily_timeline(
+    state: dict,
+    sel_d: date,
+    sel_str: str,
+    js_dow: str,
+    today_d: date,
+) -> list[dict]:
+    """평상시 매일 시간표 + 해당 요일 학원 출근/수업 + 당일 보강 + 제미나이 초기화 시각을 시간순으로 통합"""
+    entries = []
+    prep_min = int(state.get("academyPrepMin", 30))
+
+    # 1) 사용자 매일 시간표 블록
+    for idx, b in enumerate(state.get("dailyTimetable") or []):
+        s_str = str(b.get("start", "")).strip()
+        e_str = str(b.get("end", "")).strip()
+        sm = _hhmm_to_min(s_str)
+        em = _hhmm_to_min(e_str)
+        if sm is None:
+            continue
+        if em is None or em < sm:
+            em = sm + 30
+            e_str = _min_to_hhmm(em)
+        entries.append({
+            "kind": "routine",
+            "id": str(b.get("id") or f"dt-{idx}"),
+            "start": _min_to_hhmm(sm),
+            "end": _min_to_hhmm(em),
+            "startMin": sm,
+            "endMin": em,
+            "title": str(b.get("title", "")).strip(),
+            "cat": str(b.get("cat", "루틴")).strip() or "루틴",
+            "memo": str(b.get("memo", "")).strip(),
+        })
+
+    # 2) 해당 요일 학원 출근 준비(30분 전) & 수업 블록 자동 연동
+    acad_blocks = sorted(
+        state.get("academy", {}).get(js_dow, []),
+        key=lambda x: _hhmm_to_min(x.get("start", "")) or 9999,
+    )
+    if acad_blocks:
+        first_sm = _hhmm_to_min(acad_blocks[0].get("start", ""))
+        if first_sm is not None and prep_min > 0:
+            prep_sm = max(0, first_sm - prep_min)
+            entries.append({
+                "kind": "academy_prep",
+                "id": f"acad-prep-{js_dow}",
+                "start": _min_to_hhmm(prep_sm),
+                "end": _min_to_hhmm(first_sm),
+                "startMin": prep_sm,
+                "endMin": first_sm,
+                "title": f"학원 출근 · 프린트 준비 ({prep_min}분 전)",
+                "cat": "학원",
+                "memo": "자동 연동 · 이 시각부터 학원 모드 자동 전환",
+            })
+        for a_idx, ab in enumerate(acad_blocks):
+            sm = _hhmm_to_min(ab.get("start", ""))
+            em = _hhmm_to_min(ab.get("end", ""))
+            if sm is not None and em is not None:
+                entries.append({
+                    "kind": "academy",
+                    "id": f"acad-{js_dow}-{a_idx}",
+                    "start": _min_to_hhmm(sm),
+                    "end": _min_to_hhmm(em),
+                    "startMin": sm,
+                    "endMin": em,
+                    "title": "학원 수업",
+                    "cat": "학원",
+                    "memo": f"{DAY_KO[sel_d.weekday()]}요일 정규 수업 (자동 연동)",
+                })
+
+    # 3) 당일 보강 일정
+    absences = state.get("absences") or {}
+    for ab_k, ab in absences.items():
+        if ab.get("makeupDate") == sel_str:
+            sm = _hhmm_to_min(ab.get("makeupTime", ""))
+            if sm is not None:
+                em = min(24 * 60, sm + 60)
+                entries.append({
+                    "kind": "makeup",
+                    "id": f"mk-{ab_k}",
+                    "start": _min_to_hhmm(sm),
+                    "end": _min_to_hhmm(em),
+                    "startMin": sm,
+                    "endMin": em,
+                    "title": f"보강: {ab.get('student', '')}",
+                    "cat": "보강",
+                    "memo": f"원일정 {ab.get('origDate', '')[5:]} {ab.get('origTime', '')}",
+                })
+
+    # 4) 오늘인 경우 다음 제미나이 5시간 초기화 시각 마커
+    if sel_d == today_d:
+        _, cur_e, _, _ = _calc_gemini_status(state.get("gemini", {}))
+        if cur_e.date() == today_d:
+            gm = cur_e.hour * 60 + cur_e.minute
+            entries.append({
+                "kind": "gemini",
+                "id": "gem-next",
+                "start": cur_e.strftime("%H:%M"),
+                "end": cur_e.strftime("%H:%M"),
+                "startMin": gm,
+                "endMin": gm,
+                "title": "제미나이 5시간 한도 초기화",
+                "cat": "AI",
+                "memo": "토큰 초기화 시각 (자동 연동)",
+            })
+
+    kind_order = {"gemini": 0, "academy_prep": 1, "academy": 2, "makeup": 3, "routine": 4}
+    entries.sort(key=lambda x: (x["startMin"], kind_order.get(x["kind"], 9)))
+    return entries
+
+
+def _render_daily_timetable_card(
+    state: dict,
+    sel_d: date,
+    sel_str: str,
+    js_dow: str,
+    today_d: date,
+    now_dt: datetime,
+    wver: int,
+    is_top: bool = True,
+):
+    """평상시 매일 시간표 (자동 학원·보강·제미나이 통합 타임라인 + 일일 체크 + 빠른 편집)"""
+    timeline = _build_merged_daily_timeline(state, sel_d, sel_str, js_dow, today_d)
+    r_checks = state.setdefault("routineChecks", {}).setdefault(sel_str, {})
+    routine_entries = [e for e in timeline if e["kind"] == "routine"]
+    done_cnt = sum(1 for e in routine_entries if r_checks.get(e["id"]))
+    tot_cnt = len(routine_entries)
+    now_m = now_dt.hour * 60 + now_dt.minute
+    is_today = (sel_d == today_d)
+
+    # 현재 진행 중 또는 다음 예정 블록 찾기
+    active_entry = None
+    next_entry = None
+    if is_today:
+        for e in timeline:
+            if e["kind"] == "gemini":
+                continue
+            if e["startMin"] <= now_m < e["endMin"]:
+                active_entry = e
+                break
+        if active_entry is None:
+            for e in timeline:
+                if e["startMin"] > now_m:
+                    next_entry = e
+                    break
+
+    with st.container(border=True):
+        th1, th2, th3 = st.columns([4.6, 1.3, 1.3])
+        top_badge = " · `🏠 평상시 모드`" if is_top else ""
+        th1.markdown(
+            f"**🗓️ 매일 시간표 ({DAY_KO[sel_d.weekday()]}요일 · 루틴 {done_cnt}/{tot_cnt} 완료)**{top_badge}"
+        )
+
+        # 빠른 추가 팝오버
+        with th2.popover("➕ 블록 추가", use_container_width=True):
+            with st.form(f"quick_add_dt_{sel_str}_{wver}", clear_on_submit=True):
+                qa1, qa2 = st.columns(2)
+                n_start = qa1.text_input("시작 (HH:MM)", value="10:00")
+                n_end = qa2.text_input("종료 (HH:MM)", value="11:30")
+                n_title = st.text_input("할 일 / 일정명", placeholder="예: 블로그 글 작성, 운동 루틴")
+                n_cat = st.selectbox("분류", ROUTINE_CATS, index=0)
+                n_memo = st.text_input("메모 (선택)")
+                if st.form_submit_button("💾 시간표에 추가", type="primary", use_container_width=True):
+                    if _hhmm_to_min(n_start) is None or _hhmm_to_min(n_end) is None:
+                        st.error("시간을 HH:MM 형식(예: 09:30)으로 입력해 주세요.")
+                    elif not n_title.strip():
+                        st.error("일정명을 입력해 주세요.")
+                    else:
+                        state.setdefault("dailyTimetable", []).append({
+                            "id": f"dt-{int(time.time()*1000)}",
+                            "start": _min_to_hhmm(_hhmm_to_min(n_start)),
+                            "end": _min_to_hhmm(_hhmm_to_min(n_end)),
+                            "title": n_title.strip(),
+                            "cat": n_cat,
+                            "memo": n_memo.strip(),
+                        })
+                        _bump_widget_ver()
+                        _save_state(state, f"매일 시간표에 '{n_title.strip()}'을(를) 추가했습니다.")
+                        st.rerun()
+
+        if tot_cnt > 0 and th3.button("체크 초기화", key=f"rst_dt_{sel_str}_{int(is_top)}", use_container_width=True):
+            state["routineChecks"][sel_str] = {}
+            _bump_widget_ver()
+            _save_state(state, "오늘 매일 시간표 체크를 초기화했습니다.")
+            st.rerun()
+
+        if is_today:
+            if active_entry:
+                st.info(
+                    f"▶ **지금 시간대 ({active_entry['start']}–{active_entry['end']}):** "
+                    f"**{active_entry['title']}**"
+                )
+            elif next_entry:
+                wait_m = next_entry["startMin"] - now_m
+                wh, wm = divmod(wait_m, 60)
+                wait_txt = f"{wh}시간 {wm}분 후" if wh > 0 else f"{wm}분 후"
+                st.caption(
+                    f"⏭️ 다음 예정 ({wait_txt} · {next_entry['start']}): **{next_entry['title']}**"
+                )
+
+        if not timeline:
+            st.caption("등록된 매일 시간표가 없습니다. 우측 상단 [➕ 블록 추가] 또는 [⚙️ 시간표·데이터 관리]에서 설정해 주세요.")
+            return
+
+        changed_rt = False
+        for idx_e, e in enumerate(timeline):
+            kind = e["kind"]
+            is_active = bool(is_today and kind != "gemini" and e["startMin"] <= now_m < e["endMin"])
+            is_past = bool(is_today and e["endMin"] <= now_m)
+            now_tag = " &nbsp; `▶ 진행중`" if is_active else ""
+
+            if kind == "routine":
+                cur_v = bool(r_checks.get(e["id"], False))
+                emoji = ROUTINE_EMOJI.get(e["cat"], "📌")
+                c_chk, c_meta = st.columns([4.4, 1.6])
+                lbl_txt = f"{e['start']}–{e['end']}  {emoji} [{e['cat']}] {e['title']}"
+                nv = c_chk.checkbox(
+                    lbl_txt,
+                    value=cur_v,
+                    key=f"dt_chk_{sel_str}_{e['id']}_{int(is_top)}_{wver}",
+                )
+                if nv != cur_v:
+                    r_checks[e["id"]] = nv
+                    changed_rt = True
+                meta_parts = []
+                if is_active:
+                    meta_parts.append("▶ 진행중")
+                elif cur_v:
+                    meta_parts.append("✅ 완료")
+                elif is_past:
+                    meta_parts.append("경과")
+                if e["memo"]:
+                    meta_parts.append(e["memo"])
+                c_meta.caption(" · ".join(meta_parts) if meta_parts else "")
+            elif kind == "academy_prep":
+                st.markdown(
+                    f"&nbsp;&nbsp;🏫 **`{e['start']}–{e['end']}`** &nbsp; **{e['title']}**{now_tag} &nbsp; "
+                    f"<span style='color:#64748b;font-size:12px'>{html.escape(e['memo'])}</span>",
+                    unsafe_allow_html=True,
+                )
+            elif kind == "academy":
+                st.markdown(
+                    f"&nbsp;&nbsp;🏫 **`{e['start']}–{e['end']}`** &nbsp; **{e['title']}**{now_tag} &nbsp; "
+                    f"<span style='color:#64748b;font-size:12px'>{html.escape(e['memo'])}</span>",
+                    unsafe_allow_html=True,
+                )
+            elif kind == "makeup":
+                st.markdown(
+                    f"&nbsp;&nbsp;🔁 **`{e['start']}`** &nbsp; **{e['title']}**{now_tag} &nbsp; "
+                    f"<span style='color:#0369a1;font-size:12px'>{html.escape(e['memo'])}</span>",
+                    unsafe_allow_html=True,
+                )
+            elif kind == "gemini":
+                st.markdown(
+                    f"&nbsp;&nbsp;⚡ **`{e['start']}`** &nbsp; {e['title']} &nbsp; "
+                    f"<span style='color:#64748b;font-size:12px'>{html.escape(e['memo'])}</span>",
+                    unsafe_allow_html=True,
+                )
+
+        if changed_rt:
+            _save_state(state, "매일 시간표 완료 체크가 저장되었습니다.")
+            st.rerun()
+
+        st.caption("💡 매일 시간표 전체 수정·삭제는 **[⚙️ 시간표·데이터 관리]** 탭에서 표로 한 번에 편집할 수 있습니다.")
+
+
+def _render_academy_mode_card(
+    state: dict,
+    sel_d: date,
+    sel_str: str,
+    js_dow: str,
+    today_d: date,
+    wver: int,
+    is_top: bool = False,
+):
+    """학원 모드 — 학생 등원 & 프린트 + 결석예정/보강 연동 카드"""
+    k_pfx = "top" if is_top else "bot"
+    with st.container(border=True):
+        slots = sorted(state.get("students", {}).get(js_dow, []), key=lambda x: x.get("time", ""))
+        absences = state.setdefault("absences", {})
+        checks = state.setdefault("studentChecks", {}).setdefault(sel_str, {})
+
+        makeups_for_day = sorted(
+            [(k, ab) for k, ab in absences.items() if ab.get("makeupDate") == sel_str],
+            key=lambda x: x[1].get("makeupTime", ""),
+        )
+
+        regular_active = 0
+        regular_done = 0
+        absent_count = 0
+        for s in slots:
+            t_str = s.get("time", "")
+            for n in s.get("names", []):
+                ab_key = f"{sel_str}|{t_str}|{n}"
+                if ab_key in absences:
+                    absent_count += 1
+                else:
+                    regular_active += 1
+                    if checks.get(f"{t_str}|{n}"):
+                        regular_done += 1
+
+        mk_total = len(makeups_for_day)
+        mk_done = sum(1 for k, _ in makeups_for_day if checks.get(f"mk|{k}"))
+
+        total_target = regular_active + mk_total
+        total_done = regular_done + mk_done
+
+        sh1, sh2 = st.columns([5, 1.5])
+        status_extra = f" · 결석예정 {absent_count}명" if absent_count else ""
+        mk_extra = f" · 보강 {mk_done}/{mk_total}명" if mk_total else ""
+        top_badge = " · `🟢 학원 운영 중`" if is_top else ""
+        sh1.markdown(
+            f"**🏫 학원 모드 — 학생 등원 & 프린트 현황 ({DAY_KO[sel_d.weekday()]}요일 · {total_done}/{total_target}명 완료{mk_extra}{status_extra})**{top_badge}"
+        )
+        if (total_target > 0 or absent_count > 0) and sh2.button("체크 초기화", key=f"rst_stu_{k_pfx}_{sel_str}", use_container_width=True):
+            state["studentChecks"][sel_str] = {}
+            _bump_widget_ver()
+            _save_state(state, "학생 체크를 초기화했습니다.")
+            st.rerun()
+
+        if not slots and not makeups_for_day:
+            st.caption("등록된 학생 시간표가 없습니다. [⚙️ 시간표·데이터 관리] 탭에서 추가할 수 있습니다.")
+        else:
+            left_stu, right_mk = st.columns([1.45, 1])
+
+            with left_stu:
+                changed_stu = False
+                if makeups_for_day:
+                    st.markdown("**🔁 오늘 보강 예정 학생**")
+                    for ab_key, ab in makeups_for_day:
+                        mk_t = ab.get("makeupTime", "")
+                        stu_n = ab.get("student", "")
+                        orig_d = ab.get("origDate", "")[5:]
+                        chk_key = f"mk|{ab_key}"
+                        cur_v = bool(checks.get(chk_key, False))
+                        c_a, c_b = st.columns([4, 1.2])
+                        nv = c_a.checkbox(
+                            f"[{mk_t}] {stu_n} (원일정 {orig_d} 보강)",
+                            value=cur_v,
+                            key=f"chk_mk_{k_pfx}_{sel_str}_{ab_key}_{wver}",
+                        )
+                        if nv != cur_v:
+                            checks[chk_key] = nv
+                            changed_stu = True
+                        if c_b.button("보강취소", key=f"del_mk_{k_pfx}_{sel_str}_{ab_key}", use_container_width=True):
+                            del absences[ab_key]
+                            checks.pop(chk_key, None)
+                            _save_state(state, f"{stu_n} 보강 일정을 취소했습니다.")
+                            st.rerun()
+                    st.divider()
+
+                for s in slots:
+                    t_str = s.get("time", "")
+                    names = s.get("names", [])
+                    st.markdown(f"**🕒 {t_str}**")
+                    for idx, name in enumerate(names):
+                        ab_key = f"{sel_str}|{t_str}|{name}"
+                        is_absent = ab_key in absences
+                        r1, r2 = st.columns([3.2, 1.8])
+
+                        if is_absent:
+                            ab_info = absences[ab_key]
+                            mk_d_short = ab_info.get("makeupDate", "")[5:]
+                            mk_t_str = ab_info.get("makeupTime", "")
+                            r1.markdown(f"🚫 ~~{name}~~ &nbsp; `결석예정 → {mk_d_short} {mk_t_str} 보강`")
+                            if r2.button("결석해제", key=f"unab_{k_pfx}_{ab_key}_{idx}", use_container_width=True):
+                                del absences[ab_key]
+                                if st.session_state.get("pending_ab_key") == ab_key:
+                                    st.session_state.pop("pending_ab_key", None)
+                                _save_state(state, f"{name} 결석예정을 해제했습니다.")
+                                st.rerun()
+                        else:
+                            k = f"{t_str}|{name}"
+                            cur_v = bool(checks.get(k, False))
+                            nv = r1.checkbox(f"{name} (등원·프린트)", value=cur_v, key=f"stu_{k_pfx}_{sel_str}_{t_str}_{name}_{idx}_{wver}")
+                            if nv != cur_v:
+                                checks[k] = nv
+                                changed_stu = True
+
+                            pending_selected = (st.session_state.get("pending_ab_key") == ab_key)
+                            ab_chk = r2.checkbox("결석예정", value=pending_selected, key=f"ab_chk_{k_pfx}_{ab_key}_{idx}_{wver}")
+                            if ab_chk and not pending_selected:
+                                st.session_state["pending_ab_key"] = ab_key
+                                st.session_state["pending_ab_meta"] = {
+                                    "origDate": sel_str,
+                                    "origTime": t_str,
+                                    "student": name,
+                                }
+                                st.rerun()
+                            elif not ab_chk and pending_selected:
+                                st.session_state.pop("pending_ab_key", None)
+                                st.session_state.pop("pending_ab_meta", None)
+                                st.rerun()
+
+                if changed_stu:
+                    _save_state(state, "출석/프린트 체크가 저장되었습니다.")
+                    st.rerun()
+
+            with right_mk:
+                pending_key = st.session_state.get("pending_ab_key")
+                pending_meta = st.session_state.get("pending_ab_meta") or {}
+                if pending_key and pending_meta.get("origDate") == sel_str:
+                    with st.container(border=True):
+                        st.markdown(f"#### 📝 보강 일정 입력 — **{pending_meta['student']}**")
+                        st.caption(f"결석 수업: {pending_meta['origDate']} ({pending_meta['origTime']})")
+                        with st.form(f"makeup_form_{k_pfx}_{pending_key}"):
+                            mk_date = st.date_input(
+                                "보강 날짜 선택",
+                                value=sel_d + timedelta(days=1),
+                                key=f"mk_date_{k_pfx}_{pending_key}",
+                            )
+                            mk_time = st.text_input(
+                                "보강 시간 (HH:MM)",
+                                value=pending_meta["origTime"],
+                                key=f"mk_time_{k_pfx}_{pending_key}",
+                            )
+                            mk_note = st.text_input("메모 (선택)", placeholder="예: 시험 대비 보강", key=f"mk_note_{k_pfx}_{pending_key}")
+                            fc1, fc2 = st.columns(2)
+                            save_mk = fc1.form_submit_button("✅ 보강 반영", type="primary", use_container_width=True)
+                            cancel_mk = fc2.form_submit_button("취소", use_container_width=True)
+                            if save_mk:
+                                absences[pending_key] = {
+                                    "origDate": pending_meta["origDate"],
+                                    "origTime": pending_meta["origTime"],
+                                    "student": pending_meta["student"],
+                                    "makeupDate": mk_date.isoformat(),
+                                    "makeupTime": mk_time.strip() or pending_meta["origTime"],
+                                    "note": mk_note.strip(),
+                                }
+                                checks.pop(f"{pending_meta['origTime']}|{pending_meta['student']}", None)
+                                st.session_state.pop("pending_ab_key", None)
+                                st.session_state.pop("pending_ab_meta", None)
+                                _save_state(
+                                    state,
+                                    f"{pending_meta['student']} 결석예정 및 {mk_date.isoformat()} 보강이 반영되었습니다.",
+                                )
+                                st.rerun()
+                            if cancel_mk:
+                                st.session_state.pop("pending_ab_key", None)
+                                st.session_state.pop("pending_ab_meta", None)
+                                st.rerun()
+                else:
+                    with st.container(border=True):
+                        st.markdown("**📌 예정된 보강 일정 전체**")
+                        upcoming_abs = sorted(
+                            [(k, ab) for k, ab in absences.items() if ab.get("makeupDate", "") >= today_d.isoformat()],
+                            key=lambda x: (x[1].get("makeupDate", ""), x[1].get("makeupTime", "")),
+                        )
+                        if not upcoming_abs:
+                            st.caption("왼쪽 학생 옆의 [결석예정]을 체크하면 이곳에서 보강 날짜와 시간을 바로 지정할 수 있습니다.")
+                        else:
+                            for ab_key, ab in upcoming_abs:
+                                c_i1, c_i2 = st.columns([4, 1.2])
+                                c_i1.write(
+                                    f"🔁 **{ab.get('makeupDate')} {ab.get('makeupTime')}** · **{ab.get('student')}** (원일정 {ab.get('origDate', '')[5:]})"
+                                )
+                                try:
+                                    mk_target_d = date.fromisoformat(ab["makeupDate"])
+                                except Exception:
+                                    mk_target_d = today_d
+                                c_i2.button(
+                                    "이동",
+                                    key=f"jump_mk_{k_pfx}_{ab_key}",
+                                    on_click=_cb_set_today,
+                                    args=(mk_target_d,),
+                                    use_container_width=True,
+                                )
+
+
 def render():
     state = _load_state()
     now = _now_kst()
@@ -883,6 +1430,45 @@ def render():
             rel = " · 오늘" if sel_d == today_d else ""
             st.markdown(f"#### {sel_d.year}년 {sel_d.month}월 {sel_d.day}일 ({DAY_KO[sel_d.weekday()]}){rel}")
 
+        # 학원 운영 시간 자동 판정 (출근 준비 N분 전 ~ 마지막 수업 종료)
+        acad_blocks = state.get("academy", {}).get(js_dow, [])
+        prep_min = int(state.get("academyPrepMin", 30))
+        is_acad_now, acad_win = _is_academy_time(acad_blocks, now, prep_min)
+        auto_is_acad = bool(sel_d == today_d and is_acad_now)
+
+        # 모드 전환 컨트롤 바 (기본값: 자동 전환)
+        mc1, mc2 = st.columns([3.3, 3.7])
+        auto_lbl = "🔄 자동 (현재: 🏫 학원 모드)" if auto_is_acad else "🔄 자동 (현재: 🏠 평상시)"
+        mode_choice = mc1.radio(
+            "상단 표시 모드",
+            ["auto", "academy", "daily"],
+            format_func=lambda m: {
+                "auto": auto_lbl,
+                "academy": "🏫 학원 모드 위로",
+                "daily": "🗓️ 매일 시간표 위로",
+            }[m],
+            horizontal=True,
+            label_visibility="collapsed",
+            key="cal_today_mode_override",
+        )
+        effective_acad_top = auto_is_acad if mode_choice == "auto" else (mode_choice == "academy")
+
+        with mc2:
+            if acad_win is not None:
+                win_str = f"{_min_to_hhmm(acad_win[0])}–{_min_to_hhmm(acad_win[1])}"
+                if effective_acad_top:
+                    st.caption(f"🟢 현재 **{now.strftime('%H:%M')}** · **🏫 학원 모드** 상단 고정 (자동 전환 구간: `{win_str}`)")
+                else:
+                    st.caption(f"🏠 현재 **{now.strftime('%H:%M')}** · **평상시 매일 시간표** 표시 중 (학원 모드 자동 전환: `{win_str}`)")
+            else:
+                st.caption(f"🏠 현재 **{now.strftime('%H:%M')}** · {DAY_KO[sel_d.weekday()]}요일 학원 휴강 (평상시 매일 시간표 표시)")
+
+        # ★ 1순위 (맨 위): 학원 시간엔 '학원 모드', 그 외 시간엔 '평상시 매일 시간표'
+        if effective_acad_top:
+            _render_academy_mode_card(state, sel_d, sel_str, js_dow, today_d, wver, is_top=True)
+        else:
+            _render_daily_timetable_card(state, sel_d, sel_str, js_dow, today_d, now, wver, is_top=True)
+
         # 🚨 학원비 미납 즉시 알림 & 원클릭 Y/X 처리 카드
         if overdue_list:
             with st.container(border=True):
@@ -933,13 +1519,12 @@ def render():
             with st.container(border=True):
                 st.markdown("**🤖 제미나이 한도 초기화 (5시간 주기)**")
                 cur_s, cur_e, rem_m, pct = _calc_gemini_status(state.get("gemini", {}))
-                acad_blocks = state.get("academy", {}).get(js_dow, [])
-                acad_txt = ", ".join(f"{b['start']}~{b['end']}" for b in acad_blocks) if acad_blocks else "휴강"
+                acad_txt = ", ".join(f"{b['start']}–{b['end']}" for b in acad_blocks) if acad_blocks else "휴강"
                 st.info(f"🏫 **{DAY_KO[sel_d.weekday()]}요일 학원:** {acad_txt}")
 
                 rh, rm = divmod(rem_m, 60)
                 st.metric(
-                    label=f"다음 초기화 시각 ({cur_s.strftime('%H:%M')} ~ {cur_e.strftime('%H:%M')})",
+                    label=f"다음 초기화 시각 ({cur_s.strftime('%H:%M')}–{cur_e.strftime('%H:%M')})",
                     value=cur_e.strftime("%H:%M"),
                     delta=f"{rh}시간 {rm}분 남음",
                 )
@@ -967,7 +1552,7 @@ def render():
                         _save_state(state, "제미나이 기준 시각을 변경했습니다.")
                         st.rerun()
 
-        # 우측: 이날의 주요 일정 (보강 예정 + 이날 원비 납부일 포함)
+        # 우측: 이날의 주요 일정 (보강 예정 + 이날 원비 납부일 + 상품권 포함)
         with col_r:
             with st.container(border=True):
                 st.markdown("**📌 이날의 주요 일정**")
@@ -1071,196 +1656,12 @@ def render():
                             cat_lbl = FIN_CATS.get(ev.get("category", ""), "📈 금융")
                             st.write(f"{cat_lbl} **{ev.get('title', '')}**")
 
-        # 하단: 학원 모드 — 학생 등원 & 프린트 + 결석예정/보강 연동
-        with st.container(border=True):
-            slots = sorted(state.get("students", {}).get(js_dow, []), key=lambda x: x.get("time", ""))
-            absences = state.setdefault("absences", {})
-            checks = state.setdefault("studentChecks", {}).setdefault(sel_str, {})
-
-            makeups_for_day = sorted(
-                [(k, ab) for k, ab in absences.items() if ab.get("makeupDate") == sel_str],
-                key=lambda x: x[1].get("makeupTime", ""),
-            )
-
-            regular_active = 0
-            regular_done = 0
-            absent_count = 0
-            for s in slots:
-                t_str = s.get("time", "")
-                for n in s.get("names", []):
-                    ab_key = f"{sel_str}|{t_str}|{n}"
-                    if ab_key in absences:
-                        absent_count += 1
-                    else:
-                        regular_active += 1
-                        if checks.get(f"{t_str}|{n}"):
-                            regular_done += 1
-
-            mk_total = len(makeups_for_day)
-            mk_done = sum(1 for k, _ in makeups_for_day if checks.get(f"mk|{k}"))
-
-            total_target = regular_active + mk_total
-            total_done = regular_done + mk_done
-
-            sh1, sh2 = st.columns([5, 1.5])
-            status_extra = f" · 결석예정 {absent_count}명" if absent_count else ""
-            mk_extra = f" · 보강 {mk_done}/{mk_total}명" if mk_total else ""
-            sh1.markdown(
-                f"**🏫 학원 모드 — 학생 등원 & 프린트 현황 ({DAY_KO[sel_d.weekday()]}요일 · {total_done}/{total_target}명 완료{mk_extra}{status_extra})**"
-            )
-            if (total_target > 0 or absent_count > 0) and sh2.button("체크 초기화", key=f"rst_stu_{sel_str}", use_container_width=True):
-                state["studentChecks"][sel_str] = {}
-                _bump_widget_ver()
-                _save_state(state, "학생 체크를 초기화했습니다.")
-                st.rerun()
-
-            if not slots and not makeups_for_day:
-                st.caption("등록된 학생 시간표가 없습니다. [⚙️ 시간표·데이터 관리] 탭에서 추가할 수 있습니다.")
-            else:
-                left_stu, right_mk = st.columns([1.45, 1])
-
-                with left_stu:
-                    changed_stu = False
-                    if makeups_for_day:
-                        st.markdown("**🔁 오늘 보강 예정 학생**")
-                        for ab_key, ab in makeups_for_day:
-                            mk_t = ab.get("makeupTime", "")
-                            stu_n = ab.get("student", "")
-                            orig_d = ab.get("origDate", "")[5:]
-                            chk_key = f"mk|{ab_key}"
-                            cur_v = bool(checks.get(chk_key, False))
-                            c_a, c_b = st.columns([4, 1.2])
-                            nv = c_a.checkbox(
-                                f"[{mk_t}] {stu_n} (원일정 {orig_d} 보강)",
-                                value=cur_v,
-                                key=f"chk_mk_{sel_str}_{ab_key}_{wver}",
-                            )
-                            if nv != cur_v:
-                                checks[chk_key] = nv
-                                changed_stu = True
-                            if c_b.button("보강취소", key=f"del_mk_{sel_str}_{ab_key}", use_container_width=True):
-                                del absences[ab_key]
-                                checks.pop(chk_key, None)
-                                _save_state(state, f"{stu_n} 보강 일정을 취소했습니다.")
-                                st.rerun()
-                        st.divider()
-
-                    for s in slots:
-                        t_str = s.get("time", "")
-                        names = s.get("names", [])
-                        st.markdown(f"**🕒 {t_str}**")
-                        for idx, name in enumerate(names):
-                            ab_key = f"{sel_str}|{t_str}|{name}"
-                            is_absent = ab_key in absences
-                            r1, r2 = st.columns([3.2, 1.8])
-
-                            if is_absent:
-                                ab_info = absences[ab_key]
-                                mk_d_short = ab_info.get("makeupDate", "")[5:]
-                                mk_t_str = ab_info.get("makeupTime", "")
-                                r1.markdown(f"🚫 ~~{name}~~ &nbsp; `결석예정 → {mk_d_short} {mk_t_str} 보강`")
-                                if r2.button("결석해제", key=f"unab_{ab_key}_{idx}", use_container_width=True):
-                                    del absences[ab_key]
-                                    if st.session_state.get("pending_ab_key") == ab_key:
-                                        st.session_state.pop("pending_ab_key", None)
-                                    _save_state(state, f"{name} 결석예정을 해제했습니다.")
-                                    st.rerun()
-                            else:
-                                k = f"{t_str}|{name}"
-                                cur_v = bool(checks.get(k, False))
-                                nv = r1.checkbox(f"{name} (등원·프린트)", value=cur_v, key=f"stu_{sel_str}_{t_str}_{name}_{idx}_{wver}")
-                                if nv != cur_v:
-                                    checks[k] = nv
-                                    changed_stu = True
-
-                                pending_selected = (st.session_state.get("pending_ab_key") == ab_key)
-                                ab_chk = r2.checkbox("결석예정", value=pending_selected, key=f"ab_chk_{ab_key}_{idx}_{wver}")
-                                if ab_chk and not pending_selected:
-                                    st.session_state["pending_ab_key"] = ab_key
-                                    st.session_state["pending_ab_meta"] = {
-                                        "origDate": sel_str,
-                                        "origTime": t_str,
-                                        "student": name,
-                                    }
-                                    st.rerun()
-                                elif not ab_chk and pending_selected:
-                                    st.session_state.pop("pending_ab_key", None)
-                                    st.session_state.pop("pending_ab_meta", None)
-                                    st.rerun()
-
-                    if changed_stu:
-                        _save_state(state, "출석/프린트 체크가 저장되었습니다.")
-                        st.rerun()
-
-                with right_mk:
-                    pending_key = st.session_state.get("pending_ab_key")
-                    pending_meta = st.session_state.get("pending_ab_meta") or {}
-                    if pending_key and pending_meta.get("origDate") == sel_str:
-                        with st.container(border=True):
-                            st.markdown(f"#### 📝 보강 일정 입력 — **{pending_meta['student']}**")
-                            st.caption(f"결석 수업: {pending_meta['origDate']} ({pending_meta['origTime']})")
-                            with st.form(f"makeup_form_{pending_key}"):
-                                mk_date = st.date_input(
-                                    "보강 날짜 선택",
-                                    value=sel_d + timedelta(days=1),
-                                    key=f"mk_date_{pending_key}",
-                                )
-                                mk_time = st.text_input(
-                                    "보강 시간 (HH:MM)",
-                                    value=pending_meta["origTime"],
-                                    key=f"mk_time_{pending_key}",
-                                )
-                                mk_note = st.text_input("메모 (선택)", placeholder="예: 시험 대비 보강", key=f"mk_note_{pending_key}")
-                                fc1, fc2 = st.columns(2)
-                                save_mk = fc1.form_submit_button("✅ 보강 반영", type="primary", use_container_width=True)
-                                cancel_mk = fc2.form_submit_button("취소", use_container_width=True)
-                                if save_mk:
-                                    absences[pending_key] = {
-                                        "origDate": pending_meta["origDate"],
-                                        "origTime": pending_meta["origTime"],
-                                        "student": pending_meta["student"],
-                                        "makeupDate": mk_date.isoformat(),
-                                        "makeupTime": mk_time.strip() or pending_meta["origTime"],
-                                        "note": mk_note.strip(),
-                                    }
-                                    checks.pop(f"{pending_meta['origTime']}|{pending_meta['student']}", None)
-                                    st.session_state.pop("pending_ab_key", None)
-                                    st.session_state.pop("pending_ab_meta", None)
-                                    _save_state(
-                                        state,
-                                        f"{pending_meta['student']} 결석예정 및 {mk_date.isoformat()} 보강이 반영되었습니다.",
-                                    )
-                                    st.rerun()
-                                if cancel_mk:
-                                    st.session_state.pop("pending_ab_key", None)
-                                    st.session_state.pop("pending_ab_meta", None)
-                                    st.rerun()
-                    else:
-                        with st.container(border=True):
-                            st.markdown("**📌 예정된 보강 일정 전체**")
-                            upcoming_abs = sorted(
-                                [(k, ab) for k, ab in absences.items() if ab.get("makeupDate", "") >= today_d.isoformat()],
-                                key=lambda x: (x[1].get("makeupDate", ""), x[1].get("makeupTime", "")),
-                            )
-                            if not upcoming_abs:
-                                st.caption("왼쪽 학생 옆의 [결석예정]을 체크하면 이곳에서 보강 날짜와 시간을 바로 지정할 수 있습니다.")
-                            else:
-                                for ab_key, ab in upcoming_abs:
-                                    c_i1, c_i2 = st.columns([4, 1.2])
-                                    c_i1.write(
-                                        f"🔁 **{ab.get('makeupDate')} {ab.get('makeupTime')}** · **{ab.get('student')}** (원일정 {ab.get('origDate', '')[5:]})"
-                                    )
-                                    try:
-                                        mk_target_d = date.fromisoformat(ab["makeupDate"])
-                                    except Exception:
-                                        mk_target_d = today_d
-                                    c_i2.button(
-                                        "이동",
-                                        key=f"jump_mk_{ab_key}",
-                                        on_click=_cb_set_today,
-                                        args=(mk_target_d,),
-                                        use_container_width=True,
-                                    )
+        # ★ 하단 보조 영역: 상단에 안 올라간 나머지 모드 배치
+        if effective_acad_top:
+            with st.expander("🗓️ 평상시 매일 시간표 보기", expanded=False):
+                _render_daily_timetable_card(state, sel_d, sel_str, js_dow, today_d, now, wver, is_top=False)
+        else:
+            _render_academy_mode_card(state, sel_d, sel_str, js_dow, today_d, wver, is_top=False)
 
     # ==================== TAB 2: 월간 달력 ====================
     with tab_month:
@@ -1329,7 +1730,7 @@ def render():
 
             insp_dow = PY_TO_JS_DOW[inspect_d.weekday()]
             insp_acad = state.get("academy", {}).get(insp_dow, [])
-            insp_acad_txt = ", ".join(f"{b['start']}~{b['end']}" for b in insp_acad) if insp_acad else "휴강"
+            insp_acad_txt = ", ".join(f"{b['start']}–{b['end']}" for b in insp_acad) if insp_acad else "휴강"
             st.markdown(f"**{inspect_d.year}년 {inspect_d.month}월 {inspect_d.day}일 ({DAY_KO[inspect_d.weekday()]})** &nbsp;·&nbsp; 🏫 학원: `{insp_acad_txt}`")
 
             insp_tuition = _load_tuition(inspect_d.year)
@@ -1796,13 +2197,91 @@ def render():
 
     # ==================== TAB 6: 설정 (시간표 · 백업/복원) ====================
     with tab_cfg:
-        st.markdown("#### 🏫 요일별 학원 수업 시간 수정")
+        st.markdown("#### 🗓️ 평상시 매일 시간표 관리 (학원 이외 시간 상단 표시)")
+        st.caption(
+            "학원 시간 이외에는 이 매일 시간표가 `[⏰ 오늘]` 탭 맨 위에 자동으로 표시됩니다. "
+            "(학원 출근 준비·수업 시간·보강 일정·제미나이 초기화 시각은 자동으로 합쳐져 보입니다.)"
+        )
+
+        dt_rows = state.get("dailyTimetable") or []
+        df_dt = pd.DataFrame([
+            {
+                "시작": str(x.get("start", "")),
+                "종료": str(x.get("end", "")),
+                "분류": str(x.get("cat", "루틴")) if str(x.get("cat", "루틴")) in ROUTINE_CATS else "루틴",
+                "일정명": str(x.get("title", "")),
+                "메모": str(x.get("memo", "")),
+            }
+            for x in dt_rows
+        ]) if dt_rows else pd.DataFrame(columns=["시작", "종료", "분류", "일정명", "메모"])
+
+        ed_dt = st.data_editor(
+            df_dt,
+            num_rows="dynamic",
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "시작": st.column_config.TextColumn("시작 (HH:MM)", help="예: 09:00"),
+                "종료": st.column_config.TextColumn("종료 (HH:MM)", help="예: 11:30"),
+                "분류": st.column_config.SelectboxColumn("분류", options=ROUTINE_CATS),
+                "일정명": st.column_config.TextColumn("일정명"),
+                "메모": st.column_config.TextColumn("메모 (선택)"),
+            },
+            key=f"ed_daily_tt_{wver}",
+        )
+
+        dt_b1, dt_b2, _ = st.columns([1.8, 1.8, 3.4])
+        if dt_b1.button("💾 매일 시간표 저장", type="primary", key="save_daily_tt_btn", use_container_width=True):
+            new_dt = []
+            for idx_r, row in ed_dt.iterrows():
+                s_raw = "" if pd.isna(row.get("시작")) else str(row.get("시작", "")).strip()
+                e_raw = "" if pd.isna(row.get("종료")) else str(row.get("종료", "")).strip()
+                t_raw = "" if pd.isna(row.get("일정명")) else str(row.get("일정명", "")).strip()
+                c_raw = "루틴" if pd.isna(row.get("분류")) else str(row.get("분류", "루틴")).strip()
+                m_raw = "" if pd.isna(row.get("메모")) else str(row.get("메모", "")).strip()
+                sm = _hhmm_to_min(s_raw)
+                if sm is None or not t_raw:
+                    continue
+                em = _hhmm_to_min(e_raw)
+                if em is None or em < sm:
+                    em = sm + 30
+                new_dt.append({
+                    "id": f"dt-{idx_r + 1}-{sm}",
+                    "start": _min_to_hhmm(sm),
+                    "end": _min_to_hhmm(em),
+                    "cat": c_raw if c_raw in ROUTINE_CATS else "루틴",
+                    "title": t_raw,
+                    "memo": m_raw,
+                })
+            new_dt.sort(key=lambda x: _hhmm_to_min(x["start"]) or 0)
+            state["dailyTimetable"] = new_dt
+            _bump_widget_ver()
+            _save_state(state, f"매일 시간표 ({len(new_dt)}개 블록)를 구글 시트에 저장했습니다.")
+            st.rerun()
+
+        if dt_b2.button("↩️ 기본 시간표 불러오기", key="reset_daily_tt_btn", use_container_width=True):
+            state["dailyTimetable"] = [dict(x) for x in DEFAULT_DAILY_TIMETABLE]
+            _bump_widget_ver()
+            _save_state(state, "기본 매일 시간표를 복원했습니다.")
+            st.rerun()
+
+        st.divider()
+        st.markdown("#### 🏫 요일별 학원 수업 시간 & 자동 전환 기준 수정")
         st.caption("예: `16:00-21:30` (여러 타임은 쉼표로 구분: `16:00-18:30, 20:00-22:30`)")
         with st.form(f"acad_sched_form_{wver}"):
             inputs = {}
             for js_k in ["1", "2", "3", "4", "5", "6", "0"]:
                 cur_str = ", ".join(f"{b['start']}-{b['end']}" for b in state.get("academy", {}).get(js_k, []))
                 inputs[js_k] = st.text_input(JS_DOW_LABELS[js_k], value=cur_str, key=f"acad_in_{js_k}_{wver}")
+            prep_in = st.number_input(
+                "학원 모드 자동 전환 시작 (첫 수업 몇 분 전부터?)",
+                min_value=0,
+                max_value=120,
+                value=int(state.get("academyPrepMin", 30)),
+                step=5,
+                key=f"acad_prep_in_{wver}",
+                help="예: 30분으로 설정하면 16:00 수업인 날은 15:30부터 자동으로 학원 모드가 맨 위로 올라옵니다.",
+            )
             if st.form_submit_button("학원 시간표 저장", type="primary"):
                 new_acad = {}
                 for js_k, raw in inputs.items():
@@ -1815,6 +2294,7 @@ def render():
                                 arr.append({"start": s, "end": e})
                     new_acad[js_k] = arr
                 state["academy"] = new_acad
+                state["academyPrepMin"] = int(prep_in)
                 _bump_widget_ver()
                 _save_state(state, "요일별 학원 시간표를 저장했습니다.")
                 st.rerun()
