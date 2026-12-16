@@ -666,10 +666,43 @@ KO_EN_DICT = [
     ("니카라과", "nicaragua"), ("쿠바", "cuba"),
 ]
 
+_BRAND_PREFIX_WORDS = {
+    "알렉브래들리", "알렉브레들리", "알렉", "아투로푸엔테", "아르투로푸엔테", "아투로", "푸엔테", "푸엔떼",
+    "다비도프", "다비도브", "리가프리바다", "리가", "올리바", "올리브", "로키파텔", "로키",
+    "코히바", "코이바", "몬테크리스토", "몬테", "파드론", "패드론", "플라센시아", "플라센샤",
+    "쿠사노", "크라운드헤즈", "크라운드", "까리요", "카리요", "카릴로", "epc", "파운데이션",
+    "갓오브파이어", "갓옵파", "업만", "어프만", "일루지오네", "일루시오네", "호야", "조야",
+    "라오로라", "오로라", "라팔리나", "팔리나", "트리니다드", "워프드", "와프드", "애쉬튼", "애슈턴",
+    "에이징룸", "페르난데즈", "에이제이", "드류에스테이트", "드류", "던바튼", "페리오테고",
+    "다이아몬드크라운", "너브", "넙", "프로젝트", "cra",
+    "alec", "arturo", "fuente", "davidoff", "liga", "oliva", "rocky", "cohiba", "montecristo",
+    "padron", "plasencia", "cusano", "crowned", "carrillo", "foundation", "upmann", "illusione",
+    "joya", "aurora", "palina", "trinidad", "warped", "ashton", "aging", "fernandez", "drew",
+    "dunbarton", "ferio", "diamond", "nub", "project",
+}
+
+_SHARED_SUFFIX_WORDS = {
+    "토로", "로부스토", "로버스트", "로부스트", "코로나", "벨리코소", "토르페도", "토페도",
+    "퍼펙토", "튜보", "튜브", "처칠", "식스티", "디아데마", "에드문도", "서블라임", "에피큐어",
+    "틴", "박스", "샘플러", "마두로", "마듀로", "내츄럴", "내추럴", "네추럴", "네츄럴",
+    "코네티컷", "커네티컷", "하바노", "아바노", "코로호", "카메룬", "에콰도르", "브로드리프",
+    "toro", "robusto", "corona", "belicoso", "torpedo", "perfecto", "tubo", "churchill",
+    "sixty", "tin", "box", "sampler", "maduro", "natural", "connecticut", "habano", "corojo",
+}
+
 _PHONE_RE = re.compile(r"01[016789][-.\s]?\d{3,4}[-.\s]?\d{4}")
 _TOTAL_PREFIX_RE = re.compile(r"^(?:총액|총금액|총계|총|합계|결제|금액|계)\s*[:：]?\s*", re.IGNORECASE)
-_QTY_UNIT_RE = re.compile(r"(?:^|\s)(\d{1,3})\s*(?:개비|개|틴|박스|갑|봉|병|세트|set|tin|box|ea)\s*$", re.IGNORECASE)
-_QTY_X_RE = re.compile(r"(?:\s*[xX×*]\s*)(\d{1,3})\s*$")
+_QTY_EACH_PREFIX_RE = re.compile(
+    r"(?:^|\s)(?:각각|각)\s*(\d{1,3})\s*(개비|개|틴|박스|갑|봉|병|세트|set|tin|box|ea)?\s*(씩)?\s*$",
+    re.IGNORECASE,
+)
+_QTY_UNIT_RE = re.compile(
+    r"(?:^|\s)(\d{1,3})\s*(개비|개|틴|박스|갑|봉|병|세트|set|tin|box|ea)\s*(씩)?\s*$",
+    re.IGNORECASE,
+)
+_QTY_X_RE = re.compile(r"(?:\s*[xX×*]\s*)(\d{1,3})\s*(씩)?\s*$")
+_QTY_BARE_EACH_RE = re.compile(r"(?:^|\s)(\d{1,3})\s*씩\s*$")
+_KO_CIGAR_HINTS = {ko for ko, _ in KO_EN_DICT}
 
 
 def _norm_phone(raw: str) -> str:
@@ -693,23 +726,19 @@ def _parse_korean_amount(text: str) -> int | None:
     s = str(text or "").strip()
     if not s:
         return None
-    # 전화번호가 포함된 줄은 금액으로 오인하지 않도록 먼저 차단
     if _PHONE_RE.search(s):
         return None
 
-    # 괄호 안에 순수 숫자 금액이 있으면 우선 추출 (예: "총 25만원(250000)")
     paren_m = re.search(r"\(\s*₩?\s*([\d,]{4,})\s*원?\s*\)", s)
     if paren_m:
         val = int(paren_m.group(1).replace(",", ""))
         if val >= 1000:
             return val
 
-    # 괄호 제거 후 한글 금액 파싱
     cleaned = re.sub(r"\([^)]*\)", " ", s)
     cleaned = _TOTAL_PREFIX_RE.sub("", cleaned).strip()
     cleaned = cleaned.replace("₩", "").replace(",", "").strip()
 
-    # "25만 5천원" / "25만5천" / "25.5만원" / "25만"
     m_man = re.search(r"(\d+(?:\.\d+)?)\s*만(?:\s*(\d+)\s*천)?(?:\s*(\d+))?\s*원?", cleaned)
     if m_man:
         total = int(round(float(m_man.group(1)) * 10000))
@@ -719,13 +748,11 @@ def _parse_korean_amount(text: str) -> int | None:
             total += int(m_man.group(3))
         return total if total > 0 else None
 
-    # "5천원" / "55천"
     m_ch = re.search(r"(\d+(?:\.\d+)?)\s*천\s*원?", cleaned)
     if m_ch:
         total = int(round(float(m_ch.group(1)) * 1000))
         return total if total > 0 else None
 
-    # "250000원" 또는 순수 숫자 "250000" (4자리 이상)
     m_num = re.fullmatch(r"(\d{4,9})\s*원?", cleaned)
     if m_num:
         return int(m_num.group(1))
@@ -739,18 +766,212 @@ def _is_total_amount_line(line: str) -> int | None:
         return None
     if _TOTAL_PREFIX_RE.match(s):
         return _parse_korean_amount(s)
-    # 접두어가 없더라도 순수 금액 표현만 있는 줄 (예: "25만원", "250,000원", "250000")
     stripped = re.sub(r"\([^)]*\)", "", s).replace(",", "").replace("₩", "").strip()
     if re.fullmatch(r"(?:\d+(?:\.\d+)?\s*만(?:\s*\d+\s*천)?(?:\s*\d+)?\s*원?|\d{4,9}\s*원?)", stripped):
         return _parse_korean_amount(s)
     return None
 
 
-def _parse_sale_text(raw_text: str) -> dict:
-    """자유 형식 매출 텍스트에서 고객(성함·연락처), 품목 리스트(텍스트·수량), 총액을 추출"""
+def _unit_hint_from_str(unit_str: str) -> str:
+    u = str(unit_str or "").lower()
+    if "틴" in u or "tin" in u:
+        return "틴"
+    if "박스" in u or "box" in u:
+        return "박스"
+    return ""
+
+
+def _extract_qty_suffix(text: str) -> tuple[str, int | None, str, bool]:
+    """문장 끝 수량 표현('2개씩', '각 2개', '2틴', 'x3')을 추출 -> (본문, 수량|None, 단위힌트, 각/씩여부)"""
+    s = str(text or "").strip()
+    if not s:
+        return "", None, "", False
+
+    m = _QTY_EACH_PREFIX_RE.search(s)
+    if m:
+        return s[:m.start()].strip(), max(1, int(m.group(1))), _unit_hint_from_str(m.group(2)), True
+
+    m = _QTY_UNIT_RE.search(s)
+    if m:
+        return s[:m.start()].strip(), max(1, int(m.group(1))), _unit_hint_from_str(m.group(2)), bool(m.group(3))
+
+    m = _QTY_X_RE.search(s)
+    if m:
+        return s[:m.start()].strip(), max(1, int(m.group(1))), "", bool(m.group(2))
+
+    m = _QTY_BARE_EACH_RE.search(s)
+    if m:
+        return s[:m.start()].strip(), max(1, int(m.group(1))), "", True
+
+    return s, None, "", False
+
+
+def _split_outside_parens(text: str) -> list[str]:
+    """괄호 바깥의 쉼표(,) 또는 슬래시(/, 단 1/2 분수 제외)로 항목 분리"""
+    parts = []
+    buf = []
+    depth = 0
+    n = len(text)
+    for i, ch in enumerate(text):
+        if ch in "([（":
+            depth += 1
+            buf.append(ch)
+        elif ch in ")]）":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif depth == 0 and ch == ",":
+            seg = "".join(buf).strip()
+            if seg:
+                parts.append(seg)
+            buf = []
+        elif depth == 0 and ch == "/":
+            prev_ch = text[i - 1] if i > 0 else ""
+            next_ch = text[i + 1] if i + 1 < n else ""
+            if prev_ch.isdigit() and next_ch.isdigit():
+                buf.append(ch)
+            else:
+                seg = "".join(buf).strip()
+                if seg:
+                    parts.append(seg)
+                buf = []
+        else:
+            buf.append(ch)
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _starts_with_brand(text: str) -> bool:
+    toks = str(text or "").strip().lower().split()
+    if not toks:
+        return False
+    if toks[0] in _BRAND_PREFIX_WORDS:
+        return True
+    if len(toks) >= 2 and (toks[0] + toks[1]) in _BRAND_PREFIX_WORDS:
+        return True
+    return False
+
+
+def _attach_unit(query: str, unit_hint: str) -> str:
+    q = str(query or "").strip()
+    if unit_hint and unit_hint not in q:
+        return f"{q} {unit_hint}".strip()
+    return q
+
+
+def _expand_item_line(line: str) -> list[dict]:
+    """한 줄에 여러 품목이 묶여 있는 표현('쿠사노 M1,P1 2개씩', '쿠사노 M1 2개, P1 3개' 등)을 자동 분리"""
+    raw_line = str(line or "").strip()
+    if not raw_line:
+        return []
+
+    raw_segs = _split_outside_parens(raw_line)
+
+    # Case 1: 각 쉼표 구간에 개별 수량이 적힌 경우 (예: "쿠사노 M1 2개, P1 3개" / "프로젝트 40 토로 3개, 쿠바니토스 내츄럴 2틴")
+    if len(raw_segs) >= 2 and any(_extract_qty_suffix(seg)[1] is not None for seg in raw_segs[:-1]):
+        parsed_segs = [_extract_qty_suffix(seg) for seg in raw_segs]
+        first_toks = parsed_segs[0][0].split()
+        out = []
+        for idx, (seg_body, seg_qty, seg_unit, _) in enumerate(parsed_segs):
+            if not seg_body:
+                continue
+            qty_f = seg_qty if seg_qty is not None else 1
+            if idx == 0:
+                expanded = seg_body
+            else:
+                p_toks = seg_body.split()
+                if (not _starts_with_brand(seg_body)) and len(p_toks) < len(first_toks):
+                    prefix = first_toks[: len(first_toks) - len(p_toks)]
+                    expanded = " ".join(prefix + p_toks)
+                else:
+                    expanded = seg_body
+            q_final = _attach_unit(expanded, seg_unit)
+            unit_lbl = seg_unit if seg_unit else "개"
+            out.append({
+                "rawLine": f"{expanded} {qty_f}{unit_lbl}",
+                "query": q_final,
+                "qty": qty_f,
+            })
+        return out
+
+    # Case 2: 줄 끝에 공통 수량이 붙은 경우 (예: "쿠사노 M1,P1 2개씩", "푸엔테 쿠바니토스 내츄럴, 마두로 2틴씩")
+    body, shared_qty, unit_hint, _ = _extract_qty_suffix(raw_line)
+    qty_val = shared_qty if shared_qty is not None else 1
+    parts = _split_outside_parens(body)
+
+    if len(parts) <= 1:
+        q_final = _attach_unit(body, unit_hint)
+        return [{"rawLine": raw_line, "query": q_final, "qty": qty_val}] if q_final else []
+
+    # 마지막 항목 끝의 공통 비톨라/접미어 감지 (예: "올리바 세리에 O, G 로부스토 1개씩")
+    shared_suffix = ""
+    first_toks = parts[0].split()
+    last_toks = parts[-1].split()
+    if (
+        len(first_toks) >= 2
+        and len(last_toks) >= 2
+        and not _starts_with_brand(parts[-1])
+        and last_toks[-1].lower() in _SHARED_SUFFIX_WORDS
+        and first_toks[-1].lower() not in _SHARED_SUFFIX_WORDS
+        and all(len(mid.split()) == 1 for mid in parts[1:-1])
+    ):
+        shared_suffix = last_toks[-1]
+        parts[-1] = " ".join(last_toks[:-1]).strip()
+
+    first_toks = parts[0].split()
+    unit_lbl = unit_hint if unit_hint else "개"
+    out = []
+    for idx, p in enumerate(parts):
+        if not p:
+            continue
+        if idx == 0:
+            base = p
+        else:
+            p_toks = p.split()
+            if (not _starts_with_brand(p)) and len(p_toks) < len(first_toks):
+                prefix = first_toks[: len(first_toks) - len(p_toks)]
+                base = " ".join(prefix + p_toks)
+            else:
+                base = p
+        if shared_suffix and shared_suffix.lower() not in base.lower().split():
+            base = f"{base} {shared_suffix}".strip()
+        q_final = _attach_unit(base, unit_hint)
+        out.append({
+            "rawLine": f"{base} {qty_val}{unit_lbl}",
+            "query": q_final,
+            "qty": qty_val,
+        })
+    return out
+
+
+def _looks_like_cigar_line(text: str) -> bool:
+    s = str(text or "").strip().lower()
+    if not s:
+        return False
+    if re.search(r"[a-z0-9]", s):
+        return True
+    for kw in _KO_CIGAR_HINTS:
+        if kw in s:
+            return True
+    return False
+
+
+def _parse_sale_text(raw_text: str, customers: list[dict] | None = None) -> dict:
+    """자유 형식 매출 텍스트에서 고객(성함·연락처 또는 이름만), 품목 리스트(다중 전개 포함), 총액을 추출"""
     lines = [ln.strip() for ln in str(raw_text or "").splitlines() if ln.strip()]
+    cust_list = customers or []
+
+    # 기존 고객 성함 인덱스 (공백 제거)
+    cust_by_name: dict[str, list[dict]] = {}
+    for c in cust_list:
+        cn = re.sub(r"\s+", "", str(c.get("name", "")).strip())
+        if cn:
+            cust_by_name.setdefault(cn, []).append(c)
+
     customer_name = ""
     customer_phone = ""
+    matched_by_name_only = False
     total_amount = None
     parsed_items = []
 
@@ -759,7 +980,6 @@ def _parse_sale_text(raw_text: str) -> dict:
         phones = _PHONE_RE.findall(line)
         if phones and not customer_phone:
             customer_phone = _norm_phone(phones[0])
-            # 괄호 안의 중복 전화번호 및 모든 전화번호 제거 후 남은 텍스트를 성함으로
             rem = line
             for ph in phones:
                 rem = rem.replace(ph, " ")
@@ -771,46 +991,53 @@ def _parse_sale_text(raw_text: str) -> dict:
                 customer_name = rem
             continue
 
-        # 명시적 고객 접두어 줄 (전화번호 없이 "손님: 홍길동")
-        m_cust = re.match(r"^(?:손님|고객|성함)\s*[:：]\s*(.+)$", line)
+        # 2) 명시적 고객 접두어 줄 (예: "손님: 홍길동")
+        m_cust = re.match(r"^(?:손님|고객|성함|이름)\s*[:：]\s*(.+)$", line)
         if m_cust and not customer_name:
-            customer_name = m_cust.group(1).strip()
+            cand_n = re.sub(r"(?:님|씨)$", "", m_cust.group(1).strip()).strip()
+            customer_name = cand_n
+            hits = cust_by_name.get(re.sub(r"\s+", "", cand_n), [])
+            if len(hits) == 1 and not customer_phone:
+                customer_phone = _norm_phone(hits[0].get("phone", ""))
+                matched_by_name_only = True
             continue
 
-        # 2) 총 금액 줄
+        # 3) 총 금액 줄
         amt = _is_total_amount_line(line)
         if amt is not None:
             total_amount = amt
             continue
 
-        # 3) 품목 줄: 끝부분 수량 추출 (예: "3개", "2틴", "x3")
-        qty = 1
-        item_query = line
-        m_u = _QTY_UNIT_RE.search(line)
-        if m_u:
-            qty = max(1, int(m_u.group(1)))
-            unit_hint = "틴" if "틴" in m_u.group(0) or "tin" in m_u.group(0).lower() else (
-                "박스" if "박스" in m_u.group(0) or "box" in m_u.group(0).lower() else ""
-            )
-            item_query = line[:m_u.start()].strip()
-            if unit_hint and unit_hint not in item_query:
-                item_query = f"{item_query} {unit_hint}".strip()
-        else:
-            m_x = _QTY_X_RE.search(line)
-            if m_x:
-                qty = max(1, int(m_x.group(1)))
-                item_query = line[:m_x.start()].strip()
+        # 4) 연락처 없이 성함만 적은 줄 인식
+        if not customer_name and not customer_phone:
+            cand_n = re.sub(r"(?:님|씨)$", "", line).strip()
+            cand_norm = re.sub(r"\s+", "", cand_n)
+            # 4-a) 기존 손님 시트에 동일한 성함이 있으면 즉시 해당 손님으로 인식!
+            if cand_norm and cand_norm in cust_by_name:
+                hits = cust_by_name[cand_norm]
+                customer_name = cand_n
+                if len(hits) == 1:
+                    customer_phone = _norm_phone(hits[0].get("phone", ""))
+                    matched_by_name_only = True
+                continue
+            # 4-b) 첫 줄이 2~4자 순수 한글 성함이고 시가 키워드가 아니면 신규 고객명으로 인식
+            if (
+                idx == 0
+                and len(lines) >= 2
+                and re.fullmatch(r"[가-힣]{2,4}", cand_norm)
+                and not _looks_like_cigar_line(cand_n)
+            ):
+                customer_name = cand_n
+                continue
 
-        if item_query:
-            parsed_items.append({
-                "rawLine": line,
-                "query": item_query,
-                "qty": qty,
-            })
+        # 5) 품목 줄 (다중 품목 자동 전개 포함)
+        expanded = _expand_item_line(line)
+        parsed_items.extend(expanded)
 
     return {
         "customerName": customer_name,
         "customerPhone": customer_phone,
+        "matchedByNameOnly": matched_by_name_only,
         "totalAmount": total_amount,
         "items": parsed_items,
     }
@@ -950,9 +1177,21 @@ def _load_customers(force: bool = False) -> dict:
 
 
 def _match_customer(name: str, phone: str, customers: list[dict]) -> dict:
-    """성함·연락처로 기존 손님 목록 조회 -> exact / partial / new"""
+    """성함·연락처(또는 성함 단독)로 기존 손님 목록 조회 -> exact / exact_name / partial / new"""
     n_clean = re.sub(r"\s+", "", str(name or "").strip())
     p_clean = _norm_phone(phone)
+
+    # 연락처 없이 성함만 입력한 경우: 동일 성함이 1명이면 즉시 그 사람으로 인식, 2명 이상이면 선택 유도
+    if n_clean and not p_clean:
+        name_hits = [
+            c for c in customers
+            if re.sub(r"\s+", "", str(c.get("name", "")).strip()) == n_clean
+        ]
+        if len(name_hits) == 1:
+            return {"matchType": "exact_name", "customer": name_hits[0], "candidates": name_hits}
+        if len(name_hits) >= 2:
+            return {"matchType": "partial", "customer": None, "candidates": name_hits}
+        return {"matchType": "new", "customer": None, "candidates": []}
 
     exact = []
     partial = []
@@ -1319,16 +1558,16 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
         c_dt, c_hint = st.columns([1.6, 4.4])
         sale_date = c_dt.date_input("판매일", value=today_d, key=f"pos_sale_date_{dver}")
         c_hint.caption(
-            "입력 예시:\n"
-            "`홍길동 010-4444-4685` / `프로젝트 40 마두로 토로 3개` / `푸엔테 쿠바니토스 내츄럴 2틴` / `총 25만원`"
+            "입력 예시 (기존 손님은 이름만 적어도 자동 인식 · 여러 품목은 쉼표 + `2개씩` 지원):\n"
+            "`홍길동` (또는 `홍길동 010-4444-4685`) / `쿠사노 M1,P1 2개씩` / `푸엔테 쿠바니토스 내츄럴 2틴` / `총 25만원`"
         )
 
         raw_txt = st.text_area(
             "매출 텍스트 입력",
             height=145,
             placeholder=(
-                "홍길동 010-4444-4685\n"
-                "프로젝트 40 마두로 토로 3개\n"
+                "홍길동 (기존 손님은 이름만 입력 가능)\n"
+                "쿠사노 M1,P1 2개씩\n"
                 "푸엔테 쿠바니토스 내츄럴 2틴\n"
                 "총 25만원"
             ),
@@ -1341,7 +1580,7 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
             if not raw_txt.strip():
                 st.warning("매출 내용을 입력해 주세요.")
             else:
-                parsed = _parse_sale_text(raw_txt)
+                parsed = _parse_sale_text(raw_txt, customers=cust_bundle.get("customers", []))
                 # 각 품목별 유사도 후보군 계산
                 enriched_items = []
                 for pi in parsed["items"]:
@@ -1358,6 +1597,7 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
                     "saleDate": sale_date.isoformat(),
                     "customerName": parsed["customerName"],
                     "customerPhone": parsed["customerPhone"],
+                    "matchedByNameOnly": bool(parsed.get("matchedByNameOnly", False)),
                     "explicitTotal": parsed["totalAmount"],
                     "items": enriched_items,
                     "seq": int(st.session_state.get("pos_draft_seq", 0)) + 1,
@@ -1563,13 +1803,13 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
             customers = cust_bundle.get("customers", [])
             parsed_cname = draft.get("customerName", "")
             parsed_cphone = draft.get("customerPhone", "")
+            matched_name_only = bool(draft.get("matchedByNameOnly", False))
 
             customer_payload = None
             customer_ready = True
             customer_block_reason = ""
 
             if not parsed_cname and not parsed_cphone:
-                # 1번 요구사항: 성함·연락처가 없으면 "손님 탭을 작성 안하실건가요?" 한 번 되묻기
                 st.warning("❓ **고객 정보(성함·연락처)가 입력되지 않았습니다. 손님 탭을 작성 안 하실 건가요?**")
                 no_cust_choice = st.radio(
                     "손님 탭 작성 여부",
@@ -1589,19 +1829,19 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
                     customer_payload = None
                     customer_ready = True
                 else:
-                    # 인라인 고객 입력 (기존 고객 선택 또는 신규 입력)
                     in_c1, in_c2 = st.columns(2)
-                    manual_name = in_c1.text_input("성함", value="", placeholder="예: 홍길동", key=f"pos_man_cname_{seq}").strip()
-                    manual_phone = _norm_phone(in_c2.text_input("연락처", value="", placeholder="010-4444-4685", key=f"pos_man_cphone_{seq}"))
-                    if not manual_name or not manual_phone:
+                    manual_name = in_c1.text_input("성함 (기존 손님은 이름만 입력 가능)", value="", placeholder="예: 홍길동", key=f"pos_man_cname_{seq}").strip()
+                    manual_phone = _norm_phone(in_c2.text_input("연락처 (신규 손님 필수)", value="", placeholder="010-4444-4685", key=f"pos_man_cphone_{seq}"))
+                    if not manual_name:
                         customer_ready = False
-                        customer_block_reason = "손님 탭에 기록할 성함과 연락처를 모두 입력해 주세요."
+                        customer_block_reason = "손님 탭에 기록할 성함을 입력해 주세요."
                     else:
                         m_res = _match_customer(manual_name, manual_phone, customers)
-                        if m_res["matchType"] == "exact":
+                        if m_res["matchType"] in ("exact", "exact_name"):
                             ec = m_res["customer"]
+                            how_lbl = "성함 일치 자동 인식" if m_res["matchType"] == "exact_name" else "성함·연락처 일치"
                             st.success(
-                                f"🟢 **기존 손님 확인:** {ec['name']} ({_fmt_phone(ec['phone'])}) · "
+                                f"🟢 **기존 손님 확인 ({how_lbl}):** **{ec['name']}** ({_fmt_phone(ec['phone'])}) · "
                                 f"기존 누적 ₩{ec['total']:,} ({ec['visitCount']}회) → 기존 행에 이어서 기록됩니다."
                             )
                             customer_payload = {
@@ -1610,26 +1850,60 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
                                 "name": ec["name"],
                                 "phone": ec["phone"],
                             }
-                        else:
-                            if m_res["matchType"] == "partial":
-                                sim_txt = ", ".join(f"{c['name']}({_fmt_phone(c['phone'])})" for c in m_res["candidates"][:3])
-                                st.warning(f"⚠️ 유사한 기존 손님이 있습니다: {sim_txt}")
-                            st.info(f"🆕 **신규 손님 등록 예정:** {manual_name} · {_fmt_phone(manual_phone)}")
-                            confirm_new = st.checkbox(
-                                "✅ 신규 손님 성함·연락처를 확인했습니다 (손님 탭에 새로 작성)",
-                                value=False,
-                                key=f"pos_man_new_ok_{seq}",
+                        elif m_res["matchType"] == "partial":
+                            cands_c = m_res["candidates"]
+                            st.warning("⚠️ **동명이인 또는 유사한 기존 손님이 있습니다. 대상자를 선택해 주세요.**")
+                            c_opts = [f"existing|{c['rowNum']}" for c in cands_c] + (["new"] if manual_phone else [])
+                            c_map = {f"existing|{c['rowNum']}": c for c in cands_c}
+                            pick_c = st.radio(
+                                "손님 선택",
+                                options=c_opts,
+                                format_func=lambda k: (
+                                    f"🆕 신규 손님 등록 ({manual_name} · {_fmt_phone(manual_phone)})"
+                                    if k == "new"
+                                    else f"🟢 기존 손님: {c_map[k]['name']} ({_fmt_phone(c_map[k]['phone'])}) · 누적 ₩{c_map[k]['total']:,}"
+                                ),
+                                key=f"pos_man_partial_{seq}",
                             )
-                            if confirm_new:
-                                customer_payload = {"mode": "new", "name": manual_name, "phone": manual_phone}
+                            if pick_c == "new":
+                                confirm_new = st.checkbox(
+                                    "✅ 신규 손님 성함·연락처를 확인했습니다 (손님 탭에 새로 작성)",
+                                    value=False,
+                                    key=f"pos_man_pnew_ok_{seq}",
+                                )
+                                if confirm_new:
+                                    customer_payload = {"mode": "new", "name": manual_name, "phone": manual_phone}
+                                else:
+                                    customer_ready = False
+                                    customer_block_reason = "신규 손님 성함·연락처 확인 체크박스를 선택해 주세요."
                             else:
+                                chosen_c = c_map[pick_c]
+                                customer_payload = {
+                                    "mode": "existing",
+                                    "rowNum": chosen_c["rowNum"],
+                                    "name": chosen_c["name"],
+                                    "phone": chosen_c["phone"],
+                                }
+                        else:
+                            if not manual_phone:
                                 customer_ready = False
-                                customer_block_reason = "신규 손님 성함·연락처 확인 체크박스를 선택해 주세요."
+                                customer_block_reason = f"'{manual_name}' 님은 기존 손님에 없습니다. 신규 등록을 위해 연락처를 입력해 주세요."
+                            else:
+                                st.info(f"🆕 **신규 손님 등록 예정:** {manual_name} · {_fmt_phone(manual_phone)}")
+                                confirm_new = st.checkbox(
+                                    "✅ 신규 손님 성함·연락처를 확인했습니다 (손님 탭에 새로 작성)",
+                                    value=False,
+                                    key=f"pos_man_new_ok_{seq}",
+                                )
+                                if confirm_new:
+                                    customer_payload = {"mode": "new", "name": manual_name, "phone": manual_phone}
+                                else:
+                                    customer_ready = False
+                                    customer_block_reason = "신규 손님 성함·연락처 확인 체크박스를 선택해 주세요."
             else:
-                # 텍스트에서 성함 또는 연락처가 인식된 경우
                 ec1, ec2 = st.columns(2)
                 edit_cname = ec1.text_input("인식된 성함", value=parsed_cname, key=f"pos_cname_{seq}").strip()
-                edit_cphone_raw = ec2.text_input("인식된 연락처", value=_fmt_phone(parsed_cphone), key=f"pos_cphone_{seq}")
+                edit_cphone_raw = ec2.text_input("인식된 연락처 (기존 손님은 자동 채움)", value=_fmt_phone(parsed_cphone), key=f"pos_cphone_{seq}")
                 edit_cphone = _norm_phone(edit_cphone_raw)
 
                 skip_cust_override = st.checkbox(
@@ -1640,15 +1914,16 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
                 if skip_cust_override:
                     customer_payload = None
                     customer_ready = True
-                elif not edit_cname or not edit_cphone:
+                elif not edit_cname:
                     customer_ready = False
-                    customer_block_reason = "손님 탭 기록을 위해 성함과 연락처를 모두 확인해 주세요."
+                    customer_block_reason = "손님 탭 기록을 위해 성함을 확인해 주세요."
                 else:
                     m_res = _match_customer(edit_cname, edit_cphone, customers)
-                    if m_res["matchType"] == "exact":
+                    if m_res["matchType"] in ("exact", "exact_name"):
                         ec = m_res["customer"]
+                        how_lbl = "성함 일치 자동 인식" if (m_res["matchType"] == "exact_name" or matched_name_only) else "성함·연락처 일치"
                         st.success(
-                            f"🟢 **기존 손님 자동 매칭:** **{ec['name']}** ({_fmt_phone(ec['phone'])}) · "
+                            f"🟢 **기존 손님 자동 매칭 ({how_lbl}):** **{ec['name']}** ({_fmt_phone(ec['phone'])}) · "
                             f"기존 누적 ₩{ec['total']:,} ({ec['visitCount']}회 방문) → 기존 행의 다음 빈 칸에 이어서 추가됩니다."
                         )
                         customer_payload = {
@@ -1659,8 +1934,11 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
                         }
                     elif m_res["matchType"] == "partial":
                         cands_c = m_res["candidates"]
-                        st.warning("⚠️ **성함 또는 연락처 중 하나만 일치하는 기존 손님이 있습니다.**")
-                        c_opts = [f"existing|{c['rowNum']}" for c in cands_c] + ["new"]
+                        if not edit_cphone and len(cands_c) >= 2:
+                            st.warning("⚠️ **동일한 이름의 기존 손님이 여러 명입니다. 연락처로 대상자를 선택해 주세요.**")
+                        else:
+                            st.warning("⚠️ **성함 또는 연락처 중 하나만 일치하는 기존 손님이 있습니다.**")
+                        c_opts = [f"existing|{c['rowNum']}" for c in cands_c] + (["new"] if edit_cphone else [])
                         c_map = {f"existing|{c['rowNum']}": c for c in cands_c}
                         pick_c = st.radio(
                             "손님 처리 방식 선택",
@@ -1692,20 +1970,24 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
                                 "phone": chosen_c["phone"],
                             }
                     else:
-                        st.info(
-                            f"🆕 **신규 손님입니다:** **{edit_cname}** · `{_fmt_phone(edit_cphone)}`  \n"
-                            "성함과 연락처에 오타가 없는지 확인 후 아래 체크박스를 선택하면 `손님` 탭에 새로 추가됩니다."
-                        )
-                        confirm_new = st.checkbox(
-                            "✅ 신규 손님 성함·연락처를 확인했습니다 (손님 탭에 새로 작성)",
-                            value=False,
-                            key=f"pos_new_ok_{seq}",
-                        )
-                        if confirm_new:
-                            customer_payload = {"mode": "new", "name": edit_cname, "phone": edit_cphone}
-                        else:
+                        if not edit_cphone:
                             customer_ready = False
-                            customer_block_reason = "신규 손님 성함·연락처 확인을 체크해 주세요."
+                            customer_block_reason = f"'{edit_cname}' 님은 기존 손님 목록에 없습니다. 신규 손님으로 등록하려면 위 연락처 칸을 입력해 주세요."
+                        else:
+                            st.info(
+                                f"🆕 **신규 손님입니다:** **{edit_cname}** · `{_fmt_phone(edit_cphone)}`  \n"
+                                "성함과 연락처에 오타가 없는지 확인 후 아래 체크박스를 선택하면 `손님` 탭에 새로 추가됩니다."
+                            )
+                            confirm_new = st.checkbox(
+                                "✅ 신규 손님 성함·연락처를 확인했습니다 (손님 탭에 새로 작성)",
+                                value=False,
+                                key=f"pos_new_ok_{seq}",
+                            )
+                            if confirm_new:
+                                customer_payload = {"mode": "new", "name": edit_cname, "phone": edit_cphone}
+                            else:
+                                customer_ready = False
+                                customer_block_reason = "신규 손님 성함·연락처 확인을 체크해 주세요."
 
             st.divider()
 
