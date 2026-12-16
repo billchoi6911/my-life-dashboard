@@ -1,3 +1,4 @@
+import html
 import json
 import re
 import time
@@ -22,12 +23,13 @@ QUICK_MEALS = [
 
 GOAL_TAGS = ["체중감량", "항산화", "성기능개선"]
 
-# 100% 집에서 하기 편한 홈트 루틴 (수축·이완 반복 코어 운동 '바이시클 크런치' 적용)
+# 100% 집에서 하기 편한 홈트 루틴 5종 (세트별 다중 클릭 체크 지원 · 케겔 제외)
 DEFAULT_ROUTINES = [
     {
         "id": "rt_jj",
         "name": "팔벌려뛰기 (피티)",
         "target": "50회 × 2세트",
+        "sets": 2,
         "tags": ["체중감량", "항산화"],
         "minutes": 5,
     },
@@ -35,6 +37,7 @@ DEFAULT_ROUTINES = [
         "id": "rt_sq",
         "name": "맨몸 스쿼트",
         "target": "30회 × 3세트",
+        "sets": 3,
         "tags": ["체중감량", "성기능개선"],
         "minutes": 7,
     },
@@ -42,6 +45,7 @@ DEFAULT_ROUTINES = [
         "id": "rt_bp",
         "name": "버피 테스트",
         "target": "15회 × 2세트",
+        "sets": 2,
         "tags": ["체중감량", "항산화"],
         "minutes": 6,
     },
@@ -49,20 +53,15 @@ DEFAULT_ROUTINES = [
         "id": "rt_cr",
         "name": "바이시클 크런치 (코어 수축·이완)",
         "target": "20회 × 3세트",
+        "sets": 3,
         "tags": ["체중감량", "성기능개선"],
-        "minutes": 5,
-    },
-    {
-        "id": "rt_kg",
-        "name": "케겔 운동 (골반저근)",
-        "target": "10초 유지 × 15회",
-        "tags": ["성기능개선"],
         "minutes": 5,
     },
     {
         "id": "rt_br",
         "name": "글루트 브릿지 (힙·코어)",
         "target": "20회 × 2세트",
+        "sets": 2,
         "tags": ["성기능개선", "체중감량"],
         "minutes": 5,
     },
@@ -145,12 +144,43 @@ def _fmt_hm(minutes: int | None) -> str:
     return f"{h}시간 {r}분" if h > 0 else f"{r}분"
 
 
+def _infer_routine_sets(r: dict) -> int:
+    """루틴의 목표 세트 수 반환 (명시적 sets 필드 우선, 없으면 target 문자열의 'N세트' 파싱, 기본 1)"""
+    raw_sets = r.get("sets")
+    if raw_sets is not None and not isinstance(raw_sets, bool):
+        try:
+            n = int(raw_sets)
+            if n >= 1:
+                return min(20, n)
+        except Exception:
+            pass
+    m = re.search(r"(\d+)\s*세트", str(r.get("target") or ""))
+    if m:
+        return max(1, min(20, int(m.group(1))))
+    return 1
+
+
+def _get_done_sets(checks: dict, routine: dict) -> int:
+    """특정 루틴의 완료 세트 수 반환 (기존 True/False 불리언 기록과 완벽 호환)"""
+    target_sets = _infer_routine_sets(routine)
+    val = (checks or {}).get(routine["id"])
+    if val is True:
+        return target_sets
+    if val is False or val is None:
+        return 0
+    try:
+        return max(0, min(target_sets, int(val)))
+    except Exception:
+        return 0
+
+
 def _clone_default_routines() -> list[dict]:
     return [
         {
             "id": r["id"],
             "name": r["name"],
             "target": r["target"],
+            "sets": int(r["sets"]),
             "tags": list(r["tags"]),
             "minutes": r["minutes"],
         }
@@ -181,8 +211,10 @@ def _has_any_log_data(log: dict | None) -> bool:
     if (log.get("cigarMemo") or "").strip() or (log.get("memo") or "").strip():
         return True
     ex_chk = log.get("exerciseChecks") or {}
-    if isinstance(ex_chk, dict) and any(bool(v) for v in ex_chk.values()):
-        return True
+    if isinstance(ex_chk, dict):
+        for v in ex_chk.values():
+            if v is True or (isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0):
+                return True
     return False
 
 
@@ -197,7 +229,7 @@ def _default_state() -> dict:
 
 
 def _normalize_routines(routines) -> tuple[list[dict], bool]:
-    """레거시 유산소/플랭크 항목을 중복 없이 바이시클 크런치로 교체하고 ID 유일성 보장"""
+    """레거시 유산소/플랭크 교체, 기본 케겔(rt_kg) 자동 제거, sets 필드 보강 및 ID 유일성 보장"""
     if not isinstance(routines, list) or len(routines) == 0:
         return _clone_default_routines(), False
 
@@ -209,6 +241,10 @@ def _normalize_routines(routines) -> tuple[list[dict], bool]:
             changed = True
             continue
         rid = str(r.get("id") or "")
+        # 기본 케겔 항목 자동 제외
+        if rid == "rt_kg":
+            changed = True
+            continue
         if rid in ("rt_wk", "rt_plk"):
             changed = True
             if "rt_cr" in seen_ids:
@@ -217,13 +253,18 @@ def _normalize_routines(routines) -> tuple[list[dict], bool]:
                 "id": "rt_cr",
                 "name": "바이시클 크런치 (코어 수축·이완)",
                 "target": "20회 × 3세트",
+                "sets": 3,
                 "tags": ["체중감량", "성기능개선"],
                 "minutes": 5,
             }
             rid = "rt_cr"
+        r = dict(r)
+        inferred_sets = _infer_routine_sets(r)
+        if r.get("sets") != inferred_sets:
+            r["sets"] = inferred_sets
+            changed = True
         if not rid or rid in seen_ids:
             rid = f"rt_{len(out)}_{int(time.time()*1000) % 10000}"
-            r = dict(r)
             r["id"] = rid
             changed = True
         seen_ids.add(rid)
@@ -340,10 +381,24 @@ def _exercise_stats(state: dict, d_str: str) -> dict:
     routines = _get_routines(state)
     checks = log.get("exerciseChecks", {})
 
-    done_items = [r for r in routines if checks.get(r["id"])]
+    done_items = []
+    done_sets_total = 0
+    target_sets_total = 0
+    routine_min_f = 0.0
+
+    for r in routines:
+        t_sets = _infer_routine_sets(r)
+        d_sets = _get_done_sets(checks, r)
+        target_sets_total += t_sets
+        done_sets_total += d_sets
+        if d_sets >= t_sets:
+            done_items.append(r)
+        if d_sets > 0:
+            routine_min_f += (int(r.get("minutes", 5) or 5)) * (d_sets / t_sets)
+
     done_cnt = len(done_items)
     total_cnt = len(routines)
-    routine_min = sum(int(r.get("minutes", 5) or 5) for r in done_items)
+    routine_min = int(round(routine_min_f))
     legacy_min = sum(int(x.get("minutes", 0) or 0) for x in log.get("exercises", []))
     total_min = routine_min + legacy_min
 
@@ -356,6 +411,8 @@ def _exercise_stats(state: dict, d_str: str) -> dict:
     return {
         "done": done_cnt,
         "total": total_cnt,
+        "doneSets": done_sets_total,
+        "totalSets": target_sets_total,
         "minutes": total_min,
         "goalHits": goal_hits,
     }
@@ -446,19 +503,21 @@ def _evaluate_day(state: dict, d_str: str) -> dict:
             f"(🟢클린 {clean_cnt} · 🟡일반 {normal_cnt} · 🔴주의 {warn_cnt})"
         )
 
-    # 3) 홈트 체크 (15점)
+    # 3) 홈트 체크 (15점 · 세트 클릭 진행도 반영)
     done_c = ex_stat["done"]
     tot_c = max(1, ex_stat["total"])
-    ratio = done_c / tot_c
-    if done_c >= 4 or ratio >= 0.75 or ex_stat["minutes"] >= 25:
+    done_s = ex_stat.get("doneSets", 0)
+    tot_s = max(1, ex_stat.get("totalSets", 1))
+    ratio = done_s / tot_s
+    if done_c >= 4 or ratio >= 0.75 or ex_stat["minutes"] >= 22:
         ex_score = 15
-        ex_note = f"{done_c}/{tot_c} 완료 ✓ ({ex_stat['minutes']}분)"
-    elif done_c >= 2 or ratio >= 0.4 or ex_stat["minutes"] >= 12:
+        ex_note = f"{done_c}/{tot_c} 완료 ✓ ({done_s}/{tot_s}세트)"
+    elif done_c >= 2 or ratio >= 0.4 or ex_stat["minutes"] >= 10:
         ex_score = 12
-        ex_note = f"{done_c}/{tot_c} 완료 ({ex_stat['minutes']}분)"
-    elif done_c >= 1 or ex_stat["minutes"] >= 5:
+        ex_note = f"{done_c}/{tot_c} 완료 ({done_s}/{tot_s}세트)"
+    elif done_c >= 1 or done_s >= 1 or ex_stat["minutes"] >= 4:
         ex_score = 9
-        ex_note = f"{done_c}/{tot_c} 진행중"
+        ex_note = f"{done_s}/{tot_s}세트 진행중"
     elif is_today and now_min < 18 * 60:
         ex_score = 11
         ex_note = "오후·식후 예정"
@@ -495,7 +554,7 @@ def _evaluate_day(state: dict, d_str: str) -> dict:
     if s_stat["count"] > 0 and s_stat["totalMin"] < 420:
         tips.append("😴 수면 7시간 미만입니다. 낮잠 20~30분 또는 취침 시각 앞당기기를 권장합니다.")
     if done_c < 3:
-        tips.append("🏃 집에서 하는 홈트(피티·스쿼트·버피·바이시클 크런치·케겔·브릿지) 중 최소 3가지 이상 체크해 보세요.")
+        tips.append("🏃 집에서 하는 홈트(피티·스쿼트·버피·바이시클 크런치·브릿지) 중 최소 3가지 이상 완료해 보세요.")
     if cigar_load > 1.2:
         tips.append("🚬 오늘 흡연량이 기준을 넘겼습니다. 수분 섭취와 항산화 식단(토마토주스·블루베리·잎채소)을 챙겨 주세요.")
     if not tips:
@@ -749,13 +808,15 @@ def render():
                     _save_state(state, "시가 메모를 저장했습니다.")
                     st.rerun()
 
-            # 3) 홈트 전용 체크리스트 (바이시클 크런치 수축·이완 코어 포함)
+            # 3) 홈트 전용 체크리스트 (단일 클릭 블록 · 세트 수만큼 반복 클릭)
             with st.container(border=True):
                 ex_s = _exercise_stats(state, sel_str)
                 checks = log["exerciseChecks"]
 
                 eh1, eh2 = st.columns([3.8, 1.8])
-                eh1.markdown(f"**🏠 홈트 운동 체크리스트 ({ex_s['done']}/{ex_s['total']} 완료)**")
+                eh1.markdown(
+                    f"**🏠 홈트 운동 체크리스트 ({ex_s['done']}/{ex_s['total']} 완료 · {ex_s['doneSets']}/{ex_s['totalSets']}세트)**"
+                )
                 hide_done = eh2.checkbox("완료 숨기기", value=True, key=f"hide_ex_{sel_str}")
 
                 gh = ex_s["goalHits"]
@@ -764,54 +825,95 @@ def render():
                     f"🛡️ 항산화 `{gh['항산화'][0]}/{gh['항산화'][1]}` · "
                     f"⚡ 성기능개선 `{gh['성기능개선'][0]}/{gh['성기능개선'][1]}`"
                 )
-                st.progress(min(1.0, ex_s["done"] / max(1, ex_s["total"])))
+                st.progress(min(1.0, ex_s["doneSets"] / max(1, ex_s["totalSets"])))
 
-                todo_list = [r for r in routines if not checks.get(r["id"])]
-                done_list = [r for r in routines if checks.get(r["id"])]
+                todo_list = [r for r in routines if _get_done_sets(checks, r) < _infer_routine_sets(r)]
+                done_list = [r for r in routines if _get_done_sets(checks, r) >= _infer_routine_sets(r)]
 
-                changed_ex = False
                 if not todo_list:
                     st.success("🎉 오늘 홈트 루틴을 모두 완료했습니다!")
                 else:
                     for r in todo_list:
+                        t_sets = _infer_routine_sets(r)
+                        d_sets = _get_done_sets(checks, r)
                         tag_str = " · ".join(r.get("tags") or [])
-                        lbl = f"**{r['name']}** — {r.get('target', '')}  `{tag_str}`"
-                        nv = st.checkbox(lbl, value=False, key=f"exchk_{sel_str}_{r['id']}_{rver}")
-                        if nv:
+                        dots = ("●" * d_sets) + ("○" * (t_sets - d_sets))
+
+                        bc, ic = st.columns([1.15, 4.85])
+                        btn_lbl = f"{d_sets}/{t_sets}"
+                        btn_type = "primary" if d_sets > 0 else "secondary"
+                        if bc.button(
+                            btn_lbl,
+                            key=f"exbtn_{sel_str}_{r['id']}_{rver}",
+                            type=btn_type,
+                            help=f"클릭할 때마다 +1세트 ({t_sets}회 클릭 시 완료)",
+                            use_container_width=True,
+                        ):
                             wlog = _ensure_day_log(state, sel_str)
-                            wlog["exerciseChecks"][r["id"]] = True
-                            changed_ex = True
+                            next_val = min(t_sets, d_sets + 1)
+                            wlog["exerciseChecks"][r["id"]] = next_val
+                            toast_msg = (
+                                f"🎉 '{r['name']}' {t_sets}/{t_sets}세트 완료!"
+                                if next_val >= t_sets
+                                else f"💪 '{r['name']}' {next_val}/{t_sets}세트 기록됨"
+                            )
+                            _save_state(state, toast_msg)
+                            st.rerun()
+
+                        prog_hint = f" &nbsp; <span style='letter-spacing:2px;color:#4f46e5;font-weight:700'>{dots}</span>" if (t_sets > 1 and d_sets > 0) else ""
+                        ic.markdown(
+                            f"<div style='padding-top:6px'><b>{html.escape(str(r['name']))}</b> — {html.escape(str(r.get('target', '')))}{prog_hint} &nbsp; <code>{html.escape(tag_str)}</code></div>",
+                            unsafe_allow_html=True,
+                        )
 
                 if done_list:
                     if hide_done:
-                        with st.expander(f"✅ 완료하여 지운 운동 ({len(done_list)}개 · 취소하려면 펼치기)", expanded=False):
+                        with st.expander(f"✅ 완료하여 지운 운동 ({len(done_list)}개 · 취소하려면 클릭)", expanded=False):
                             for r in done_list:
+                                t_sets = _infer_routine_sets(r)
                                 tag_str = " · ".join(r.get("tags") or [])
-                                lbl = f"~~{r['name']} ({r.get('target', '')})~~  `{tag_str}`"
-                                nv = st.checkbox(lbl, value=True, key=f"exdone_{sel_str}_{r['id']}_{rver}")
-                                if not nv:
+                                bc, ic = st.columns([1.25, 4.75])
+                                if bc.button(
+                                    f"✅ {t_sets}/{t_sets}",
+                                    key=f"exdone_{sel_str}_{r['id']}_{rver}",
+                                    help="클릭하면 0세트로 되돌립니다",
+                                    use_container_width=True,
+                                ):
                                     wlog = _ensure_day_log(state, sel_str)
-                                    wlog["exerciseChecks"][r["id"]] = False
-                                    changed_ex = True
+                                    wlog["exerciseChecks"][r["id"]] = 0
+                                    _save_state(state, f"'{r['name']}' 완료를 0세트로 되돌렸습니다.")
+                                    st.rerun()
+                                ic.markdown(
+                                    f"<div style='padding-top:6px'><s>{html.escape(str(r['name']))} ({html.escape(str(r.get('target', '')))})</s> &nbsp; <code>{html.escape(tag_str)}</code></div>",
+                                    unsafe_allow_html=True,
+                                )
                     else:
                         st.divider()
                         for r in done_list:
+                            t_sets = _infer_routine_sets(r)
                             tag_str = " · ".join(r.get("tags") or [])
-                            lbl = f"~~{r['name']} ({r.get('target', '')})~~ ✅ `{tag_str}`"
-                            nv = st.checkbox(lbl, value=True, key=f"exdone_v_{sel_str}_{r['id']}_{rver}")
-                            if not nv:
+                            bc, ic = st.columns([1.25, 4.75])
+                            if bc.button(
+                                f"✅ {t_sets}/{t_sets}",
+                                key=f"exdone_v_{sel_str}_{r['id']}_{rver}",
+                                help="클릭하면 0세트로 되돌립니다",
+                                use_container_width=True,
+                            ):
                                 wlog = _ensure_day_log(state, sel_str)
-                                wlog["exerciseChecks"][r["id"]] = False
-                                changed_ex = True
-
-                if changed_ex:
-                    _save_state(state, "운동 완료 체크가 구글 시트에 저장되었습니다.")
-                    st.rerun()
+                                wlog["exerciseChecks"][r["id"]] = 0
+                                _save_state(state, f"'{r['name']}' 완료를 0세트로 되돌렸습니다.")
+                                st.rerun()
+                            ic.markdown(
+                                f"<div style='padding-top:6px'><s>{html.escape(str(r['name']))} ({html.escape(str(r.get('target', '')))})</s> &nbsp; <code>{html.escape(tag_str)}</code></div>",
+                                unsafe_allow_html=True,
+                            )
 
                 with st.expander("⚙️ 홈트 루틴 편집 (추가 · 삭제 · 기본값 복원)", expanded=False):
                     for idx, r in enumerate(routines):
                         rc1, rc2 = st.columns([5, 1])
-                        rc1.write(f"• **{r['name']}** ({r.get('target', '')}) — {', '.join(r.get('tags', []))}")
+                        rc1.write(
+                            f"• **{r['name']}** ({r.get('target', '')} · {_infer_routine_sets(r)}세트) — {', '.join(r.get('tags', []))}"
+                        )
                         if rc2.button("삭제", key=f"del_rt_{r['id']}_{idx}", use_container_width=True):
                             state["exerciseRoutines"].pop(idx)
                             _save_state(state, "운동 루틴 항목을 삭제했습니다.")
@@ -819,25 +921,28 @@ def render():
 
                     with st.form("add_routine_item_form", clear_on_submit=True):
                         rn = st.text_input("운동명", placeholder="예: 레그레이즈 / 데드버그 / 팔굽혀펴기")
-                        c1, c2 = st.columns([2.5, 1.2])
+                        c1, c2, c3 = st.columns([2.2, 1.0, 1.0])
                         rt = c1.text_input("목표 횟수·시간", placeholder="예: 15회 × 3세트")
-                        rm = c2.number_input("예상(분)", 1, 120, 5)
+                        rs = c2.number_input("세트 수", 1, 10, 2)
+                        rm = c3.number_input("예상(분)", 1, 120, 5)
                         rtags = st.multiselect("목적 태그", GOAL_TAGS, default=["체중감량"])
                         if st.form_submit_button("루틴 항목 추가", use_container_width=True):
                             if rn.strip():
+                                target_str = rt.strip() or f"{int(rs)}세트"
                                 state["exerciseRoutines"].append({
                                     "id": f"rt_{int(time.time()*1000)}",
                                     "name": rn.strip(),
-                                    "target": rt.strip(),
+                                    "target": target_str,
+                                    "sets": int(rs),
                                     "tags": rtags or ["체중감량"],
                                     "minutes": int(rm),
                                 })
                                 _save_state(state, "새 운동 루틴 항목을 추가했습니다.")
                                 st.rerun()
 
-                    if st.button("🔄 기본 홈트 6종으로 초기화", key="reset_default_routines", use_container_width=True):
+                    if st.button("🔄 기본 홈트 5종으로 초기화", key="reset_default_routines", use_container_width=True):
                         state["exerciseRoutines"] = _clone_default_routines()
-                        _save_state(state, "기본 홈트 6종으로 초기화했습니다.")
+                        _save_state(state, "기본 홈트 5종으로 초기화했습니다.")
                         st.rerun()
 
         # 우측: 식단(음식 품질 정밀 자동판정 + 원클릭 등급 전환) & 16:8 단식 + 메모
