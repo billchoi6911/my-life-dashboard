@@ -276,6 +276,11 @@ def _find_matching_customer(sender: str, customers: list[dict]) -> dict | None:
     return hits[0] if len(hits) == 1 else None
 
 
+def _cb_apply_sim_preset(bank: str, text: str):
+    st.session_state["dep_sim_bank_sel"] = bank
+    st.session_state["dep_sim_text_in"] = text
+
+
 def render():
     today_d = _today_kst()
     cfg = _load_config()
@@ -366,7 +371,7 @@ def render():
                 for idx, dep in enumerate(shown_pending):
                     did = str(dep.get("id") or f"dep_{idx}")
                     bank = str(dep.get("bank") or "기타")
-                    bank_icon = "🟦" if bank == "신한은행" else ("🩵" if bank == "우리은행" else "🏦")
+                    bank_icon = "🟦" if bank == "신한은행" else ("💙" if bank == "우리은행" else "🏦")
                     acct_sfx = str(dep.get("accountSuffix") or "").strip()
                     acct_txt = f" (`*{acct_sfx}`)" if acct_sfx else ""
                     sender = str(dep.get("sender") or "입금자 미상")
@@ -749,33 +754,48 @@ def render():
             st.markdown("#### 🧪 입금 알림 실시간 테스트 시뮬레이터")
             st.caption("실제 갤럭시 MacroDroid를 연결하기 전에, 은행 푸시/문자 문구를 넣어 Apps Script 파싱과 대기함/자동 `Y` 동작을 바로 검증할 수 있습니다.")
 
+            if "dep_sim_bank_sel" not in st.session_state:
+                st.session_state["dep_sim_bank_sel"] = "우리은행"
+            if "dep_sim_text_in" not in st.session_state:
+                st.session_state["dep_sim_text_in"] = "[우리은행] 입금 450,000원 김학부모 1002-***-1234 잔액 2,350,000원"
+
             pr1, pr2, pr3, pr4 = st.columns(4)
-            if pr1.button("🩵 우리 학원비 샘플", key="sim_p1", use_container_width=True):
-                st.session_state["sim_bank"] = "우리은행"
-                st.session_state["sim_text"] = "[우리은행] 입금 450,000원 김학부모 1002-***-1234 잔액 2,350,000원"
-                st.rerun()
-            if pr2.button("🟦 신한 학원비 샘플", key="sim_p2", use_container_width=True):
-                st.session_state["sim_bank"] = "신한은행"
-                st.session_state["sim_text"] = "[신한은행] 12/16 14:20 110-***-5678 입금 400,000원 이학부모 잔액 1,800,000원"
-                st.rerun()
-            if pr3.button("🚬 신한 시가샵 샘플", key="sim_p3", use_container_width=True):
-                st.session_state["sim_bank"] = "신한은행"
-                st.session_state["sim_text"] = "[신한은행] 입금 85,000원 홍길동 110-***-9999 잔액 1,885,000원"
-                st.rerun()
-            if pr4.button("🚫 출금 무시 샘플", key="sim_p4", use_container_width=True):
-                st.session_state["sim_bank"] = "신한은행"
-                st.session_state["sim_text"] = "[신한은행] 출금 50,000원 카드결제 110-***-9999 잔액 1,835,000원"
-                st.rerun()
+            pr1.button(
+                "💙 우리 학원비 샘플",
+                key="sim_p1",
+                on_click=_cb_apply_sim_preset,
+                args=("우리은행", "[우리은행] 입금 450,000원 김학부모 1002-***-1234 잔액 2,350,000원"),
+                use_container_width=True,
+            )
+            pr2.button(
+                "🟦 신한 학원비 샘플",
+                key="sim_p2",
+                on_click=_cb_apply_sim_preset,
+                args=("신한은행", "[신한은행] 12/16 14:20 110-***-5678 입금 400,000원 이학부모 잔액 1,800,000원"),
+                use_container_width=True,
+            )
+            pr3.button(
+                "🚬 신한 시가샵 샘플",
+                key="sim_p3",
+                on_click=_cb_apply_sim_preset,
+                args=("신한은행", "[신한은행] 입금 85,000원 홍길동 110-***-9999 잔액 1,885,000원"),
+                use_container_width=True,
+            )
+            pr4.button(
+                "🚫 출금 무시 샘플",
+                key="sim_p4",
+                on_click=_cb_apply_sim_preset,
+                args=("신한은행", "[신한은행] 출금 50,000원 카드결제 110-***-9999 잔액 1,835,000원"),
+                use_container_width=True,
+            )
 
             sim_bank = st.selectbox(
                 "은행 선택",
                 ["신한은행", "우리은행", "기타"],
-                index=["신한은행", "우리은행", "기타"].index(st.session_state.get("sim_bank", "우리은행")),
                 key="dep_sim_bank_sel",
             )
             sim_text = st.text_area(
                 "알림 본문 (실제 은행 푸시나 문자를 그대로 붙여넣어 테스트 가능)",
-                value=st.session_state.get("sim_text", "[우리은행] 입금 450,000원 김학부모 1002-***-1234 잔액 2,350,000원"),
                 height=90,
                 key="dep_sim_text_in",
             )
