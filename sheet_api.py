@@ -193,3 +193,12 @@ def update_tuition(
     if expected_name:
         payload["expectedName"] = str(expected_name).strip()
     return bridge_post(payload)
+
+def ingest_deposit(bank: str, title: str, text: str, dry_run: bool = False) -> dict:
+    return bridge_post({
+        "action": "ingest_deposit",
+        "bank": str(bank or "").strip(),
+        "title": str(title or "").strip(),
+        "text": str(text or "").strip(),
+        "dryRun": bool(dry_run),
+    })

@@ -1549,14 +1549,41 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
         st.session_state["pos_draft_ver"] = 0
     dver = st.session_state["pos_draft_ver"]
 
+    prefill = st.session_state.get("pos_prefill_deposit")
+    default_sale_d = today_d
+    default_raw_txt = ""
+    if isinstance(prefill, dict):
+        try:
+            default_sale_d = date.fromisoformat(str(prefill.get("date", today_d.isoformat())))
+        except Exception:
+            default_sale_d = today_d
+        pf_lines = []
+        if prefill.get("sender"):
+            pf_lines.append(str(prefill["sender"]).strip())
+        pf_lines.append("")
+        if _safe_int(prefill.get("amount", 0)) > 0:
+            pf_lines.append(f"총 {_safe_int(prefill['amount']):,}원")
+        default_raw_txt = "\n".join(pf_lines)
+
     # 1. 텍스트 입력 영역
     with st.container(border=True):
+        if isinstance(prefill, dict):
+            pf_c1, pf_c2 = st.columns([5.2, 1.3])
+            pf_c1.success(
+                f"📥 **입금 자동화 연동 중:** {prefill.get('bank', '')} · **{prefill.get('sender', '미상')}** · "
+                f"`₩{_safe_int(prefill.get('amount', 0)):,}` ({prefill.get('date', '')}) — 가운데 빈 줄에 팔린 품목만 적어 주세요."
+            )
+            if pf_c2.button("연동 해제", key="pos_clear_prefill", use_container_width=True):
+                st.session_state.pop("pos_prefill_deposit", None)
+                st.session_state["pos_draft_ver"] = dver + 1
+                st.rerun()
+
         st.markdown("#### ✍️ 텍스트 간편 매출 입력")
         st.caption(
             "성함·연락처(생략 가능), 구매 품목·수량, 총 결제금액(생략 시 단가 자동 합산)을 자유롭게 입력한 뒤 **[🔍 인식 결과 확인]**을 누르세요."
         )
         c_dt, c_hint = st.columns([1.6, 4.4])
-        sale_date = c_dt.date_input("판매일", value=today_d, key=f"pos_sale_date_{dver}")
+        sale_date = c_dt.date_input("판매일", value=default_sale_d, key=f"pos_sale_date_{dver}")
         c_hint.caption(
             "입력 예시 (기존 손님은 이름만 적어도 자동 인식 · 여러 품목은 쉼표 + `2개씩` 지원):\n"
             "`홍길동` (또는 `홍길동 010-4444-4685`) / `쿠사노 M1,P1 2개씩` / `푸엔테 쿠바니토스 내츄럴 2틴` / `총 25만원`"
@@ -1564,6 +1591,7 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
 
         raw_txt = st.text_area(
             "매출 텍스트 입력",
+            value=default_raw_txt,
             height=145,
             placeholder=(
                 "홍길동 (기존 손님은 이름만 입력 가능)\n"
@@ -2041,6 +2069,22 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
                         else:
                             c_msg = "손님 탭 미작성"
 
+                        # 입금 자동화에서 넘어온 건이면 대기함 상태도 완료로 자동 업데이트
+                        linked_dep = st.session_state.pop("pos_prefill_deposit", None)
+                        if isinstance(linked_dep, dict) and linked_dep.get("depositId"):
+                            try:
+                                dq = sheet_api.get_kv("deposit_queue")
+                                if isinstance(dq, list):
+                                    for d_it in dq:
+                                        if d_it.get("id") == linked_dep["depositId"]:
+                                            d_it["status"] = "applied_cigar"
+                                            d_it["appliedNote"] = f"시가샵 매출관리 반영 ({items_summary})"
+                                            break
+                                    sheet_api.set_kv("deposit_queue", dq)
+                                    st.session_state.pop("deposit_queue", None)
+                            except Exception:
+                                pass
+
                         st.session_state["pos_last_success"] = (
                             f"✅ **시트 일괄 반영 완료!** — "
                             f"재고 {ded_cnt}종 차감 · `매출` 탭 ₩{int(final_amount):,} 기록({draft['saleDate']}) · {c_msg}"
@@ -2242,6 +2286,14 @@ def render():
 
     cust_cnt = len(cust_bundle.get("customers", []))
     cust_tab_lbl = f"👥 고객관리 ({cust_cnt}명)" if cust_bundle.get("live") else "👥 고객관리"
+
+    active_prefill = st.session_state.get("pos_prefill_deposit")
+    if isinstance(active_prefill, dict):
+        st.info(
+            f"📥 **입금 자동화에서 불러온 건 대기 중:** "
+            f"**{active_prefill.get('sender', '미상')}** · `₩{_safe_int(active_prefill.get('amount', 0)):,}` "
+            f"({active_prefill.get('date', '')}) — 아래 **[💵 매출관리]** 탭에서 팔린 품목만 추가해 반영하세요!"
+        )
 
     tab_inv, tab_sales, tab_cust = st.tabs([
         "📦 재고관리",

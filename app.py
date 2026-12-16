@@ -4,6 +4,7 @@ import calendar_view
 import health_view
 import cigar_view
 import asset_view
+import deposit_view
 
 st.set_page_config(
     page_title="나의 통합 대시보드",
@@ -41,15 +42,20 @@ if not st.session_state["authenticated"]:
                 st.error("비밀번호가 일치하지 않습니다.")
     st.stop()
 
-# 2. 상단 가로 메뉴 바 (캘린더 · 건강 · 재고 · 자산)
+# 2. 상단 가로 메뉴 바 (캘린더 · 건강 · 시가샵 관리 · 입금 자동화 · 자산)
 MENU_ITEMS = [
     "📅 캘린더",
     "🏥 건강",
     "🚬 시가샵 관리",
+    "📥 입금 자동화",
     "📊 자산 (종합 성과)",
 ]
 
-col_nav, col_status, col_out = st.columns([5.8, 1.5, 1.0])
+pending_nav = st.session_state.pop("pending_nav_target", None)
+if pending_nav in MENU_ITEMS:
+    st.session_state["main_nav_radio"] = pending_nav
+
+col_nav, col_status, col_out = st.columns([6.2, 1.3, 1.0])
 
 with col_nav:
     selected = st.radio(
@@ -57,6 +63,7 @@ with col_nav:
         MENU_ITEMS,
         horizontal=True,
         label_visibility="collapsed",
+        key="main_nav_radio",
     )
 
 with col_status:
@@ -80,5 +87,7 @@ elif selected == "🏥 건강":
     health_view.render()
 elif selected == "🚬 시가샵 관리":
     cigar_view.render()
+elif selected == "📥 입금 자동화":
+    deposit_view.render()
 elif selected == "📊 자산 (종합 성과)":
     asset_view.render()
