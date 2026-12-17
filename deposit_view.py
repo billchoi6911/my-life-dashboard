@@ -68,6 +68,45 @@ def _norm_str(val) -> str:
     return re.sub(r"\s+", "", str(val or "").strip())
 
 
+_CARD_ISSUER_PATTERNS = [
+    ("국민", r"(?:KB|국민)"),
+    ("신한", r"(?:신한|SH\d)"),
+    ("현대", r"(?:현대|HD\d)"),
+    ("하나", r"(?:하나|외환|HN\d)"),
+    ("롯데", r"(?:롯데|LT\d)"),
+    ("삼성", r"(?:삼성|SS\d)"),
+    ("BC", r"(?:BC|비씨)"),
+    ("농협", r"(?:NH|농협)"),
+    ("우리", r"(?:우리|WR\d)"),
+    ("광주", r"(?:광주)"),
+    ("전북", r"(?:전북)"),
+    ("수협", r"(?:수협)"),
+    ("제주", r"(?:제주)"),
+    ("씨티", r"(?:씨티)"),
+]
+
+
+def _normalize_card_issuer(raw: str) -> str:
+    """카드사 표기('KB00000000', '000000000BC', 'KB국민', '국민카드' 등)를 표준 카드사명으로 통일."""
+    s = _norm_str(raw).upper()
+    if not s:
+        return ""
+    for canon, pat in _CARD_ISSUER_PATTERNS:
+        if re.search(pat, s, re.IGNORECASE):
+            return canon
+    cleaned = re.sub(r"카드$", "", str(raw or "").strip())
+    return cleaned.strip()
+
+
+def _extract_card_issuer(dep: dict) -> str:
+    """입금 건의 sender(우선) 또는 rawText에서 카드사명 추출."""
+    for field in (dep.get("sender", ""), dep.get("senderCore", ""), dep.get("rawText", "")):
+        iss = _normalize_card_issuer(str(field or ""))
+        if iss and any(iss == c for c, _ in _CARD_ISSUER_PATTERNS):
+            return iss
+    return ""
+
+
 def _book_assessed_price(b: dict) -> int:
     lp = _safe_int(b.get("listPrice", 0))
     grade = str(b.get("grade", "B") or "B").strip().upper()[:1]
@@ -97,6 +136,7 @@ def _default_config() -> dict:
         "payerMap": {},
         "tuitionOverrides": {},
         "cardStudents": [],
+        "cardStudentIssuers": {},
         "cardExtras": [],
         "cigarRegulars": [],
         "ignoreSenders": [
@@ -184,6 +224,24 @@ def _normalize_config(raw) -> dict:
             cfg["tuitionOverrides"] = ov
         if isinstance(raw.get("cardStudents"), list):
             cfg["cardStudents"] = list(dict.fromkeys(str(x).strip() for x in raw["cardStudents"] if str(x).strip()))
+        if isinstance(raw.get("cardStudentIssuers"), dict):
+            clean_iss = {}
+            for k, v in raw["cardStudentIssuers"].items():
+                ks = str(k or "").strip()
+                if not ks:
+                    continue
+                if isinstance(v, str):
+                    raw_lst = [x.strip() for x in v.split(",") if x.strip()]
+                elif isinstance(v, list):
+                    raw_lst = [str(x).strip() for x in v if str(x).strip()]
+                else:
+                    raw_lst = []
+                norm_lst = list(dict.fromkeys(_normalize_card_issuer(x) for x in raw_lst if _normalize_card_issuer(x)))
+                clean_iss[ks] = norm_lst
+                base_k = re.sub(r"\([^)]*\)", "", ks).strip()
+                if base_k and base_k not in cfg["cardStudents"]:
+                    cfg["cardStudents"].append(base_k)
+            cfg["cardStudentIssuers"] = clean_iss
         if isinstance(raw.get("cardExtras"), list):
             clean_ex = []
             for ex in raw["cardExtras"]:
@@ -586,6 +644,20 @@ def _due_day_distance(due_day, dep_date_str: str) -> int:
         return 50
 
 
+def _get_student_issuers(it: dict, issuer_map: dict) -> list[str]:
+    """행 전체 이름('이름 (과학)') 우선, 없으면 기본 이름('이름') 기준으로 등록된 카드사 목록 반환."""
+    if not isinstance(issuer_map, dict) or not issuer_map:
+        return []
+    full_n = _norm_str(it.get("name", ""))
+    base_n = _norm_str(re.sub(r"\([^)]*\)", "", str(it.get("name") or it.get("rawName") or "")))
+    norm_map = {_norm_str(k): v for k, v in issuer_map.items()}
+    if full_n and full_n in norm_map:
+        return list(norm_map[full_n] or [])
+    if base_n and base_n in norm_map:
+        return list(norm_map[base_n] or [])
+    return []
+
+
 def _suggest_card_matches(
     dep: dict,
     tuition_items: list[dict],
@@ -593,12 +665,18 @@ def _suggest_card_matches(
     target_month: int,
     dep_date_str: str,
 ) -> dict:
-    """카드 정산 1건에 대해 원금 역산 + 카드결제 학생 미납 후보 + 외부(엄마 학생) 매칭 계산."""
+    """카드 정산 1건에 대해 원금 역산 + (카드사 + 원금) 우선 매칭 + 외부(엄마 학생) 매칭 계산."""
     settled = _safe_int(dep.get("amount", 0))
     est = _estimate_card_original(settled)
     orig = est["orig"]
+    issuer = _extract_card_issuer(dep)
 
     card_stu_set = {_norm_str(x) for x in (cfg.get("cardStudents") or []) if str(x).strip()}
+    issuer_map = cfg.get("cardStudentIssuers") or {}
+    for k in issuer_map:
+        bk = _norm_str(re.sub(r"\([^)]*\)", "", str(k or "")))
+        if bk:
+            card_stu_set.add(bk)
     card_extras = cfg.get("cardExtras") or []
     book_max = _safe_int(cfg.get("bookMaxAmount", 60000), 60000)
 
@@ -607,6 +685,12 @@ def _suggest_card_matches(
 
     def _is_card_stu(it: dict) -> bool:
         return (not card_stu_set) or (_base_name(it) in card_stu_set)
+
+    def _matches_issuer(it: dict) -> bool:
+        if not issuer:
+            return False
+        stu_iss = _get_student_issuers(it, issuer_map)
+        return issuer in stu_iss
 
     def _is_unpaid(it: dict) -> bool:
         st_v = str((it.get("statuses") or {}).get(str(target_month), "")).strip().upper()
@@ -624,10 +708,12 @@ def _suggest_card_matches(
         elif 0 < (orig - ex_amt) <= book_max:
             extra_combo.append({"extra": ex, "bookDiff": orig - ex_amt})
 
-    # 2) 카드 결제 학생 단일 행 / 복수 과목 합산 (예: 본과목 + 과학) 매칭
-    unpaid_single_card = []
+    # 2) 카드 결제 학생 단일 행 매칭 (카드사 일치 우선 분리)
+    unpaid_issuer_card = []
+    unpaid_fallback_card = []
     unpaid_single_other = []
-    paid_single_card = []
+    paid_issuer_card = []
+    paid_fallback_card = []
 
     by_base: dict[str, list[dict]] = {}
     for it in tuition_items:
@@ -637,17 +723,27 @@ def _suggest_card_matches(
             continue
         if _is_unpaid(it):
             if _is_card_stu(it):
-                unpaid_single_card.append(it)
+                if _matches_issuer(it):
+                    unpaid_issuer_card.append(it)
+                else:
+                    unpaid_fallback_card.append(it)
             else:
                 unpaid_single_other.append(it)
         elif _is_card_stu(it):
-            paid_single_card.append(it)
+            if _matches_issuer(it):
+                paid_issuer_card.append(it)
+            else:
+                paid_fallback_card.append(it)
 
-    unpaid_single_card.sort(key=lambda x: _due_day_distance(x.get("dueDay"), dep_date_str))
+    unpaid_issuer_card.sort(key=lambda x: _due_day_distance(x.get("dueDay"), dep_date_str))
+    unpaid_fallback_card.sort(key=lambda x: _due_day_distance(x.get("dueDay"), dep_date_str))
     unpaid_single_other.sort(key=lambda x: _due_day_distance(x.get("dueDay"), dep_date_str))
+    unpaid_single_card = unpaid_issuer_card + unpaid_fallback_card
+    paid_single_card = paid_issuer_card + paid_fallback_card
 
     # 복수 과목 합산 (같은 학생의 2개 이상 미납 행 합 == orig)
-    unpaid_multi_self = []
+    unpaid_multi_issuer = []
+    unpaid_multi_fallback = []
     paid_multi_self = []
     for bname, rows in by_base.items():
         if len(rows) < 2:
@@ -657,47 +753,71 @@ def _suggest_card_matches(
         tot_r = sum(_safe_int(r.get("amount", 0)) for r in rows)
         if tot_r == orig and tot_r > 0:
             if all(_is_unpaid(r) for r in rows):
-                unpaid_multi_self.append(rows)
+                if issuer and any(_matches_issuer(r) for r in rows):
+                    unpaid_multi_issuer.append(rows)
+                else:
+                    unpaid_multi_fallback.append(rows)
             elif any(not _is_unpaid(r) for r in rows):
                 paid_multi_self.append(rows)
+    unpaid_multi_self = unpaid_multi_issuer + unpaid_multi_fallback
 
-    # 3) 2명 합산 정산 추정 (같은 날 카드사 합산 입금: 예 100만원 = 50만+50만, 90만원 = 45만+45만)
+    # 3) 2명 합산 정산 추정 (같은 카드사 합산 조합을 최우선 정렬)
     unpaid_card_rows = [it for it in tuition_items if _is_card_stu(it) and _is_unpaid(it) and _safe_int(it.get("amount", 0)) > 0]
-    pair_combos = []
-    if not unpaid_single_card and not unpaid_multi_self and not extra_exact:
+    pair_scored = []
+    if not unpaid_issuer_card and not unpaid_multi_issuer and not extra_exact:
         for i in range(len(unpaid_card_rows)):
             for j in range(i + 1, len(unpaid_card_rows)):
                 r1, r2 = unpaid_card_rows[i], unpaid_card_rows[j]
                 if _safe_int(r1.get("amount", 0)) + _safe_int(r2.get("amount", 0)) == orig:
-                    pair_combos.append((r1, r2))
-        # 학생 1명 + 외부(엄마 학생) 합산도 탐지 (예: 50만 + 23만 = 73만)
+                    iss_score = int(_matches_issuer(r1)) + int(_matches_issuer(r2))
+                    pair_scored.append((iss_score, (r1, r2)))
         for ex in card_extras:
             ex_amt = _safe_int(ex.get("amount", 0))
             rem = orig - ex_amt
             if rem > 0:
                 for r1 in unpaid_card_rows:
                     if _safe_int(r1.get("amount", 0)) == rem:
-                        pair_combos.append((r1, {"name": f"{ex['name']}(외부)", "amount": ex_amt, "rowNum": 0}))
+                        iss_score = int(_matches_issuer(r1)) + 1
+                        pair_scored.append((iss_score, (r1, {"name": f"{ex['name']}(외부)", "amount": ex_amt, "rowNum": 0})))
 
-    # 기본 프리셀렉트 행 번호 리스트 (확실한 단일 추천일 때만 자동 선택)
+    pair_scored.sort(key=lambda x: -x[0])
+    if pair_scored and pair_scored[0][0] == 2:
+        pair_combos = [p for sc, p in pair_scored if sc == 2][:5]
+    elif not unpaid_single_card and not unpaid_multi_self:
+        pair_combos = [p for _, p in pair_scored][:5]
+    else:
+        pair_combos = []
+
+    # 4) 기본 프리셀렉트 행 번호 리스트 (카드사+원금 정확 일치 최우선 -> 단일 후보일 때만 자동 선택)
     default_row_nums = []
-    if len(unpaid_single_card) == 1 and not unpaid_multi_self and not extra_exact:
-        default_row_nums = [int(unpaid_single_card[0]["rowNum"])]
-    elif len(unpaid_multi_self) == 1 and not unpaid_single_card and not extra_exact:
-        default_row_nums = [int(r["rowNum"]) for r in unpaid_multi_self[0]]
-    elif len(pair_combos) == 1 and all(_safe_int(x.get("rowNum", 0)) > 0 for x in pair_combos[0]):
-        default_row_nums = [int(x["rowNum"]) for x in pair_combos[0]]
+    if not extra_exact:
+        if len(unpaid_issuer_card) == 1 and not unpaid_multi_issuer:
+            default_row_nums = [int(unpaid_issuer_card[0]["rowNum"])]
+        elif len(unpaid_multi_issuer) == 1 and not unpaid_issuer_card:
+            default_row_nums = [int(r["rowNum"]) for r in unpaid_multi_issuer[0]]
+        elif not unpaid_issuer_card and not unpaid_multi_issuer:
+            if len(unpaid_single_card) == 1 and not unpaid_multi_self:
+                default_row_nums = [int(unpaid_single_card[0]["rowNum"])]
+            elif len(unpaid_multi_self) == 1 and not unpaid_single_card:
+                default_row_nums = [int(r["rowNum"]) for r in unpaid_multi_self[0]]
+            elif len(pair_combos) == 1 and all(_safe_int(x.get("rowNum", 0)) > 0 for x in pair_combos[0]):
+                default_row_nums = [int(x["rowNum"]) for x in pair_combos[0]]
 
     return {
         "est": est,
+        "issuer": issuer,
         "extra_exact": extra_exact,
         "extra_combo": extra_combo,
+        "unpaid_issuer_card": unpaid_issuer_card,
+        "unpaid_fallback_card": unpaid_fallback_card,
         "unpaid_single_card": unpaid_single_card,
         "unpaid_single_other": unpaid_single_other,
+        "unpaid_multi_issuer": unpaid_multi_issuer,
         "unpaid_multi_self": unpaid_multi_self,
+        "paid_issuer_card": paid_issuer_card,
         "paid_single_card": paid_single_card,
         "paid_multi_self": paid_multi_self,
-        "pair_combos": pair_combos[:5],
+        "pair_combos": pair_combos,
         "default_row_nums": default_row_nums,
     }
 
@@ -1171,7 +1291,12 @@ def render():
             )
 
             # 카드 학생을 위쪽에 우선 정렬한 멀티셀렉트 옵션 맵
+            issuer_map_ui = cfg.get("cardStudentIssuers") or {}
             card_stu_set_ui = {_norm_str(x) for x in (cfg.get("cardStudents") or []) if str(x).strip()}
+            for k_iss in issuer_map_ui:
+                bk_i = _norm_str(re.sub(r"\([^)]*\)", "", str(k_iss or "")))
+                if bk_i:
+                    card_stu_set_ui.add(bk_i)
             ordered_tuition = sorted(
                 tuition_items,
                 key=lambda it: (
@@ -1187,7 +1312,13 @@ def render():
                 if not it:
                     return str(rnum)
                 b_n = _norm_str(re.sub(r"\([^)]*\)", "", str(it.get("name") or "")))
-                c_tag = "💳" if b_n in card_stu_set_ui else "·"
+                iss_lst = _get_student_issuers(it, issuer_map_ui)
+                if iss_lst:
+                    c_tag = f"💳[{'/'.join(iss_lst)}]"
+                elif b_n in card_stu_set_ui:
+                    c_tag = "💳"
+                else:
+                    c_tag = "·"
                 st_v = str((it.get("statuses") or {}).get(str(m_num), "")).strip().upper()
                 st_tag = " [이미Y]" if st_v == "Y" else (" [X]" if st_v == "X" else " [미납]")
                 return f"{c_tag} {it['name']} (₩{_safe_int(it.get('amount', 0)):,} · {it.get('dueDay') or '-'}일){st_tag}"
@@ -1223,7 +1354,8 @@ def render():
                     )
                     ct2.caption(f"🕒 {rec_at}")
 
-                    # 추천 배너 표시
+                    # 추천 배너 표시 (카드사+원금 정확 일치 최우선)
+                    card_iss = sug.get("issuer", "")
                     hints = []
                     if sug["extra_exact"]:
                         for ex in sug["extra_exact"]:
@@ -1235,20 +1367,32 @@ def render():
                             hints.append(
                                 f"👩 **외부/엄마 학생 + 교재 추정:** `{ex['name']}` ₩{_safe_int(ex['amount']):,} + 책 ₩{ec['bookDiff']:,}"
                             )
-                    if sug["unpaid_single_card"]:
-                        names_s = ", ".join(
-                            f"**{x['name']}**(납부일 {x.get('dueDay') or '-'}일)" for x in sug["unpaid_single_card"]
+                    if sug["unpaid_issuer_card"]:
+                        names_iss = ", ".join(
+                            f"**{x['name']}**(납부일 {x.get('dueDay') or '-'}일)" for x in sug["unpaid_issuer_card"]
                         )
-                        hints.append(f"🏫 **카드 미납 추천 ({cur_sel_m}월):** {names_s}")
-                    if sug["unpaid_multi_self"]:
+                        hints.append(f"🎯 **[{card_iss}카드 + 원금] 1순위 추천 ({cur_sel_m}월 미납):** {names_iss}")
+                    if sug["unpaid_multi_issuer"]:
+                        for grp in sug["unpaid_multi_issuer"]:
+                            hints.append(f"🎯 **[{card_iss}카드] 복수 과목 합산 1순위 추천:** " + " + ".join(f"**{r['name']}**" for r in grp))
+                    if sug["unpaid_fallback_card"]:
+                        names_fb = ", ".join(
+                            f"{x['name']}({x.get('dueDay') or '-'}일)" for x in sug["unpaid_fallback_card"]
+                        )
+                        if sug["unpaid_issuer_card"] or sug["unpaid_multi_issuer"]:
+                            hints.append(f"ℹ️ 같은 원비의 다른 카드사 미납 학생: {names_fb}")
+                        else:
+                            hints.append(f"🏫 **카드 미납 후보 ({cur_sel_m}월 · 타 카드 사용 가능성):** {names_fb}")
+                    if sug["unpaid_multi_self"] and not sug["unpaid_multi_issuer"]:
                         for grp in sug["unpaid_multi_self"]:
-                            hints.append("🏫 **복수 과목 합산 미납 추천:** " + " + ".join(f"**{r['name']}**" for r in grp))
+                            hints.append("🏫 **복수 과목 합산 미납 후보:** " + " + ".join(f"**{r['name']}**" for r in grp))
                     if sug["pair_combos"]:
                         p_txts = [
                             " + ".join(f"{x['name']}(₩{_safe_int(x.get('amount', 0)):,})" for x in pair)
                             for pair in sug["pair_combos"]
                         ]
-                        hints.append(f"🧩 **합산 정산 추정 (2건):** " + " / ".join(p_txts))
+                        iss_tag = f"[{card_iss}] " if card_iss else ""
+                        hints.append(f"🧩 **{iss_tag}합산 정산 추정 (2건):** " + " / ".join(p_txts))
                     if not hints and sug["unpaid_single_other"]:
                         o_names = ", ".join(x["name"] for x in sug["unpaid_single_other"])
                         hints.append(f"ℹ️ 일반 학생 중 동일 원비 미납: {o_names}")
@@ -1256,11 +1400,12 @@ def render():
                     if hints:
                         st.info("  \n".join(hints))
 
-                    paid_refs = [x["name"] for x in sug["paid_single_card"]] + [
-                        " + ".join(r["name"] for r in grp) for grp in sug["paid_multi_self"]
-                    ]
-                    if paid_refs:
-                        st.caption(f"참고 — {cur_sel_m}월 이미 `Y` 완료된 동일 원비 카드 학생: {', '.join(paid_refs)}")
+                    paid_iss_refs = [f"🎯{x['name']}({card_iss})" for x in sug["paid_issuer_card"]]
+                    paid_other_refs = [x["name"] for x in sug["paid_single_card"] if x not in sug["paid_issuer_card"]]
+                    paid_multi_refs = [" + ".join(r["name"] for r in grp) for grp in sug["paid_multi_self"]]
+                    all_paid_refs = paid_iss_refs + paid_other_refs + paid_multi_refs
+                    if all_paid_refs:
+                        st.caption(f"참고 — {cur_sel_m}월 이미 `Y` 완료된 동일 원비 카드 학생: {', '.join(all_paid_refs)}")
 
                     # 액션 행: 학생 멀티셀렉트 + 월 선택 + 버튼 3종
                     ac1, ac2 = st.columns([4.4, 1.0])
@@ -1287,6 +1432,20 @@ def render():
                             st.caption(f"✅ 선택 원비 합계 **`₩{sel_sum:,}`** = 역산 원금 정확 일치")
                         else:
                             st.caption(f"⚠️ 선택 원비 합계 `₩{sel_sum:,}` (역산 원금 대비 차액 `{diff_c:+,}원`)")
+
+                    learn_card_iss = False
+                    if card_iss and sel_rows:
+                        missing_iss = [
+                            row_to_item[r]["name"]
+                            for r in sel_rows
+                            if r in row_to_item and card_iss not in _get_student_issuers(row_to_item[r], issuer_map_ui)
+                        ]
+                        if missing_iss:
+                            learn_card_iss = st.checkbox(
+                                f"🧠 다음부터 [{card_iss}카드]를 {', '.join(missing_iss)} 주력 카드에 추가 기억",
+                                value=False,
+                                key=f"card_learn_iss_{did}_{wver}",
+                            )
 
                     cb1, cb2, cb3 = st.columns([2.0, 1.8, 1.6])
                     has_extra_hit = bool(sug["extra_exact"] or sug["extra_combo"])
@@ -1319,6 +1478,23 @@ def render():
                             dep["matchedRows"] = [int(r) for r in sel_rows]
                             dep["matchedMonth"] = int(sel_m_card)
                             dep["matchedYear"] = int(dep_year)
+                            if card_iss and learn_card_iss:
+                                iss_cfg = cfg.setdefault("cardStudentIssuers", {})
+                                cfg_changed = False
+                                for r_num in sel_rows:
+                                    it_l = row_to_item[r_num]
+                                    l_key = it_l["name"]
+                                    cur_lst = list(iss_cfg.get(l_key) or [])
+                                    if card_iss not in cur_lst:
+                                        cur_lst.append(card_iss)
+                                        iss_cfg[l_key] = cur_lst
+                                        b_nm = re.sub(r"\([^)]*\)", "", l_key).strip()
+                                        if b_nm and b_nm not in cfg.setdefault("cardStudents", []):
+                                            cfg["cardStudents"].append(b_nm)
+                                        cfg_changed = True
+                                if cfg_changed:
+                                    _save_config(cfg, f"'{', '.join(applied_names)}' 주력 카드사에 [{card_iss}]을(를) 추가 학습했습니다.")
+
                             dep["appliedNote"] = (
                                 f"💳 카드 원금 ₩{orig_amt:,}({est['cardType']}) → "
                                 f"{dep_year}년 {sel_m_card}월 '{' + '.join(applied_names)}' Y 반영 완료"
@@ -1851,20 +2027,37 @@ def render():
                 _save_config(cfg, f"학생별 실입금액 예외 ({len(new_ov)}건)를 저장했습니다.")
                 st.rerun()
 
-        # 3-2b) 카드 결제 학생 & 외부(엄마 학생) 카드 고정 금액 관리
+        # 3-2b) 카드 결제 학생 · 주력 카드사 & 외부(엄마 학생) 카드 규칙 관리
         with st.container(border=True):
-            st.markdown("#### 💳 카드 결제 학생 & 외부(엄마 학생) 카드 정산 규칙")
+            st.markdown("#### 💳 카드 결제 학생 · 주력 카드사 & 외부(엄마 학생) 카드 정산 규칙")
             st.caption(
-                "여기에 등록된 학생들을 카드 정산 입금 시 **최우선 추천 후보**로 띄워줍니다. "
-                "(복수 과목 수강생은 기본 이름만 적어두면 과학 행·합산 금액까지 자동 포함됩니다.)"
+                "학생별 주력 카드사(`국민 · 신한 · 현대 · 하나 · 롯데 · BC · 농협 · 삼성`)를 지정해 두면, "
+                "같은 원비 학생이 여러 명이어도 **`카드사 + 원금` 일치 학생을 1순위로 자동 선택**합니다. "
+                "(복수 카드를 쓰면 쉼표로 구분 · 과목별 카드가 다르면 `이름 (과학)`처럼 별도 행 등록 가능)"
             )
-            cur_cs_str = ", ".join(cfg.get("cardStudents", []))
-            new_cs_str = st.text_input(
-                "카드 결제 학생 목록 (쉼표 구분)",
-                value=cur_cs_str,
-                placeholder="예: 홍길동, 김철수",
-                key=f"dep_card_stus_{wver}",
+            iss_map_cfg = cfg.get("cardStudentIssuers") or {}
+            cs_rows = []
+            seen_cs = set()
+            for k_cs, v_iss in iss_map_cfg.items():
+                cs_rows.append({"학생명": k_cs, "주력카드사": ", ".join(v_iss or [])})
+                seen_cs.add(_norm_str(re.sub(r"\([^)]*\)", "", str(k_cs))))
+            for nm_cs in cfg.get("cardStudents", []):
+                if _norm_str(nm_cs) not in seen_cs:
+                    cs_rows.append({"학생명": nm_cs, "주력카드사": ""})
+            cs_df = pd.DataFrame(cs_rows if cs_rows else [{"학생명": "", "주력카드사": ""}])
+            ed_cs = st.data_editor(
+                cs_df,
+                num_rows="dynamic",
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "학생명": st.column_config.TextColumn("학생명 (예: 홍길동 또는 홍길동 (과학))"),
+                    "주력카드사": st.column_config.TextColumn("주력 카드사 (쉼표 구분: 국민, 신한, 현대, 하나, 롯데, BC, 농협)"),
+                },
+                key=f"dep_ed_card_stus_{wver}",
             )
+
+            st.caption("👩 **외부 / 엄마 학생 고정 카드 결제 (내 학원 원비 Y 제외)**")
             ex_list = cfg.get("cardExtras", [])
             ex_rows = [
                 {"이름": x.get("name", ""), "결제원금": _safe_int(x.get("amount", 0)), "메모": x.get("note", "")}
@@ -1883,8 +2076,21 @@ def render():
                 },
                 key=f"dep_ed_card_ex_{wver}",
             )
-            if st.button("💾 카드 결제 학생·외부 규칙 저장", key="dep_save_card_rules"):
-                cfg["cardStudents"] = list(dict.fromkeys(x.strip() for x in new_cs_str.split(",") if x.strip()))
+            if st.button("💾 카드 학생·카드사·외부 규칙 저장", key="dep_save_card_rules"):
+                new_cs_list = []
+                new_iss_map = {}
+                for _, r in ed_cs.iterrows():
+                    sn = "" if pd.isna(r.get("학생명")) else str(r.get("학생명", "")).strip()
+                    if not sn:
+                        continue
+                    raw_i = "" if pd.isna(r.get("주력카드사")) else str(r.get("주력카드사", "")).strip()
+                    iss_list = list(dict.fromkeys(
+                        _normalize_card_issuer(x) for x in raw_i.split(",") if _normalize_card_issuer(x)
+                    ))
+                    new_iss_map[sn] = iss_list
+                    b_sn = re.sub(r"\([^)]*\)", "", sn).strip()
+                    if b_sn and b_sn not in new_cs_list:
+                        new_cs_list.append(b_sn)
                 new_ex = []
                 for _, r in ed_ex.iterrows():
                     en = "" if pd.isna(r.get("이름")) else str(r.get("이름", "")).strip()
@@ -1892,8 +2098,10 @@ def render():
                     em = "" if pd.isna(r.get("메모")) else str(r.get("메모", "")).strip()
                     if en and ea > 0:
                         new_ex.append({"name": en, "amount": ea, "note": em})
+                cfg["cardStudents"] = new_cs_list
+                cfg["cardStudentIssuers"] = new_iss_map
                 cfg["cardExtras"] = new_ex
-                _save_config(cfg, f"카드 학생 {len(cfg['cardStudents'])}명 · 외부 카드 {len(new_ex)}건 저장 완료!")
+                _save_config(cfg, f"카드 학생 {len(new_cs_list)}명(카드사 {len(new_iss_map)}건) · 외부 카드 {len(new_ex)}건 저장 완료!")
                 st.rerun()
 
         # 3-3) 시가샵 미등록 단골 목록
