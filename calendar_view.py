@@ -1380,6 +1380,99 @@ def _render_academy_mode_card(
                                 )
 
 
+def _sort_student_slots(slots: list[dict]) -> list[dict]:
+    return sorted(
+        slots,
+        key=lambda x: (_hhmm_to_min(x.get("time", "")) if _hhmm_to_min(x.get("time", "")) is not None else 9999, str(x.get("time", ""))),
+    )
+
+
+def _update_student_slot(
+    state: dict,
+    dow: str,
+    orig_time: str,
+    new_time_raw: str,
+    new_names_raw: str,
+) -> tuple[bool, str]:
+    """특정 요일·시간대 슬롯의 시간 및 학생 명단을 수정 (다른 기존 시간대와 겹치면 자동 병합)."""
+    norm_t = _normalize_time_str(new_time_raw, allow_24=False)
+    if not norm_t:
+        return False, "시간 형식을 확인해 주세요. (예: 1700, 17:00)"
+
+    names = list(dict.fromkeys(x.strip() for x in str(new_names_raw or "").split(",") if x.strip()))
+    students_map = state.setdefault("students", {})
+    cur_list = [dict(x, names=list(x.get("names", []))) for x in students_map.get(dow, [])]
+
+    # 기존 orig_time 슬롯 제거
+    remaining = [x for x in cur_list if x.get("time") != orig_time]
+
+    if not names:
+        students_map[dow] = _sort_student_slots(remaining)
+        return True, f"{JS_DOW_LABELS.get(dow, dow)} {orig_time} 시간대에 학생이 없어 삭제했습니다."
+
+    existing_target = next((x for x in remaining if x.get("time") == norm_t), None)
+    if existing_target is not None:
+        existing_target["names"] = list(dict.fromkeys(existing_target["names"] + names))
+        msg = f"{JS_DOW_LABELS.get(dow, dow)} {norm_t} 시간대에 병합하여 수정했습니다."
+    else:
+        remaining.append({"time": norm_t, "names": names})
+        msg = f"{JS_DOW_LABELS.get(dow, dow)} {norm_t} 시간대를 수정했습니다."
+
+    students_map[dow] = _sort_student_slots(remaining)
+    return True, msg
+
+
+def _move_student_slot(
+    state: dict,
+    src_dow: str,
+    src_time: str,
+    student_name: str,
+    dst_dow: str,
+    dst_time_raw: str,
+) -> tuple[bool, str]:
+    """학생 1명만 기존 시간대에서 빼서 원하는 요일·시간대로 이동 (기존 시간대가 비면 자동 삭제, 대상 시간대가 있으면 병합)."""
+    norm_dst_t = _normalize_time_str(dst_time_raw, allow_24=False)
+    if not norm_dst_t:
+        return False, "이동할 시간 형식을 확인해 주세요. (예: 1830, 18:30)"
+    if src_dow == dst_dow and src_time == norm_dst_t:
+        return False, "현재와 같은 요일·시간입니다. 다른 요일이나 시간을 입력해 주세요."
+
+    students_map = state.setdefault("students", {})
+
+    # 1) 출발 요일·시간대에서 해당 학생만 제거
+    src_list = [dict(x, names=list(x.get("names", []))) for x in students_map.get(src_dow, [])]
+    removed = False
+    new_src_list = []
+    for slot in src_list:
+        if slot.get("time") == src_time and student_name in slot["names"]:
+            slot["names"] = [n for n in slot["names"] if n != student_name]
+            removed = True
+            if slot["names"]:
+                new_src_list.append(slot)
+        else:
+            new_src_list.append(slot)
+
+    if not removed:
+        return False, f"'{student_name}' 학생을 {JS_DOW_LABELS.get(src_dow, src_dow)} {src_time}에서 찾지 못했습니다."
+
+    students_map[src_dow] = _sort_student_slots(new_src_list)
+
+    # 2) 도착 요일·시간대에 해당 학생 추가 (기존 슬롯 있으면 병합)
+    dst_list = [dict(x, names=list(x.get("names", []))) for x in students_map.get(dst_dow, [])]
+    target_slot = next((x for x in dst_list if x.get("time") == norm_dst_t), None)
+    if target_slot is not None:
+        if student_name not in target_slot["names"]:
+            target_slot["names"].append(student_name)
+    else:
+        dst_list.append({"time": norm_dst_t, "names": [student_name]})
+
+    students_map[dst_dow] = _sort_student_slots(dst_list)
+
+    src_lbl = f"{JS_DOW_LABELS.get(src_dow, src_dow)} {src_time}"
+    dst_lbl = f"{JS_DOW_LABELS.get(dst_dow, dst_dow)} {norm_dst_t}"
+    return True, f"'{student_name}' 학생을 {src_lbl} → {dst_lbl}(으)로 이동했습니다."
+
+
 def render():
     state = _load_state()
     now = _now_kst()
@@ -2329,18 +2422,83 @@ def render():
                 st.rerun()
 
         st.divider()
-        st.markdown("#### 👥 요일별 학생 시간표 추가 / 삭제")
-        sel_dow = st.selectbox("요일 선택", ["1", "2", "3", "4", "5", "6", "0"], format_func=lambda k: JS_DOW_LABELS[k])
-        cur_slots = sorted(state.get("students", {}).get(sel_dow, []), key=lambda x: x.get("time", ""))
-        for idx_s, s in enumerate(cur_slots):
-            sc1, sc2 = st.columns([6, 1])
-            sc1.write(f"**{s['time']}** — {', '.join(s.get('names', []))}")
-            if sc2.button("삭제", key=f"del_slot_{sel_dow}_{s['time']}_{idx_s}"):
-                state["students"][sel_dow] = [x for x in cur_slots if x["time"] != s["time"]]
-                _save_state(state, "학생 시간대를 삭제했습니다.")
-                st.rerun()
+        st.markdown("#### 👥 요일별 학생 시간표 수정 / 이동 / 추가 / 삭제")
+        dow_keys = ["1", "2", "3", "4", "5", "6", "0"]
+        sel_dow = st.selectbox("요일 선택", dow_keys, format_func=lambda k: JS_DOW_LABELS[k], key="stu_cfg_sel_dow")
+        cur_slots = _sort_student_slots(list(state.get("students", {}).get(sel_dow, [])))
 
-        with st.form("add_stu_slot", clear_on_submit=True):
+        if not cur_slots:
+            st.caption(f"{JS_DOW_LABELS[sel_dow]}에 등록된 학생 시간표가 없습니다.")
+        else:
+            for idx_s, s in enumerate(cur_slots):
+                slot_t = s.get("time", "")
+                slot_names = list(s.get("names", []))
+                sc1, sc2, sc3 = st.columns([5.2, 1.1, 1.0])
+                sc1.markdown(f"**{slot_t}** — {', '.join(slot_names)}")
+
+                with sc2.popover("✏️ 수정", use_container_width=True):
+                    with st.form(f"edit_slot_form_{sel_dow}_{slot_t}_{idx_s}_{wver}"):
+                        ed_t = st.text_input("시간 (예: 1700)", value=slot_t)
+                        ed_names = st.text_input(
+                            "학생 이름 (쉼표로 구분 · 비우면 삭제)",
+                            value=", ".join(slot_names),
+                        )
+                        if st.form_submit_button("💾 수정 저장", type="primary", use_container_width=True):
+                            ok_ed, msg_ed = _update_student_slot(state, sel_dow, slot_t, ed_t, ed_names)
+                            if ok_ed:
+                                _bump_widget_ver()
+                                _save_state(state, msg_ed)
+                                st.rerun()
+                            else:
+                                st.error(msg_ed)
+
+                if sc3.button("삭제", key=f"del_slot_{sel_dow}_{slot_t}_{idx_s}", use_container_width=True):
+                    state["students"][sel_dow] = [x for x in cur_slots if x.get("time") != slot_t]
+                    _bump_widget_ver()
+                    _save_state(state, f"{JS_DOW_LABELS[sel_dow]} {slot_t} 시간대를 삭제했습니다.")
+                    st.rerun()
+
+            # 학생 1명 빠른 시간·요일 이동 (기존 시간대 전체 삭제 없이 한 명만 쏙 이동)
+            move_entries = []
+            for s in cur_slots:
+                for nm in s.get("names", []):
+                    move_entries.append((s.get("time", ""), nm))
+
+            if move_entries:
+                with st.form(f"move_single_stu_{sel_dow}_{wver}", clear_on_submit=False):
+                    st.markdown("**🔀 학생 1명 빠른 시간·요일 이동**")
+                    mv1, mv2, mv3, mv4 = st.columns([2.2, 1.4, 1.4, 1.2])
+                    pick_idx = mv1.selectbox(
+                        "이동할 학생",
+                        options=list(range(len(move_entries))),
+                        format_func=lambda i: f"{move_entries[i][1]} (현재 {move_entries[i][0]})",
+                    )
+                    dst_dow = mv2.selectbox(
+                        "이동할 요일",
+                        options=dow_keys,
+                        index=dow_keys.index(sel_dow),
+                        format_func=lambda k: JS_DOW_LABELS[k],
+                    )
+                    dst_time_in = mv3.text_input(
+                        "이동할 시간 (예: 1830)",
+                        value=move_entries[pick_idx][0],
+                    )
+                    with mv4:
+                        st.write("")
+                        st.write("")
+                        do_move = st.form_submit_button("🔀 이동 적용", type="primary", use_container_width=True)
+                    if do_move:
+                        src_t_mv, stu_mv = move_entries[pick_idx]
+                        ok_mv, msg_mv = _move_student_slot(state, sel_dow, src_t_mv, stu_mv, dst_dow, dst_time_in)
+                        if ok_mv:
+                            _bump_widget_ver()
+                            _save_state(state, msg_mv)
+                            st.rerun()
+                        else:
+                            st.error(msg_mv)
+
+        with st.form(f"add_stu_slot_{sel_dow}_{wver}", clear_on_submit=True):
+            st.markdown("**➕ 학생 시간대 추가**")
             c1, c2 = st.columns([1.5, 4])
             s_time = c1.text_input("시간 (예: 1600)", value="16:00")
             s_names = c2.text_input("학생 이름 (쉼표로 구분)")
@@ -2350,13 +2508,14 @@ def render():
                 if not norm_st:
                     st.error("시간 형식을 확인해 주세요. (예: 1600, 16:00)")
                 elif names:
-                    lst = list(state.get("students", {}).get(sel_dow, []))
-                    found = next((x for x in lst if x["time"] == norm_st), None)
+                    lst = [dict(x, names=list(x.get("names", []))) for x in state.get("students", {}).get(sel_dow, [])]
+                    found = next((x for x in lst if x.get("time") == norm_st), None)
                     if found:
                         found["names"] = list(dict.fromkeys(found["names"] + names))
                     else:
                         lst.append({"time": norm_st, "names": names})
-                    state["students"][sel_dow] = lst
+                    state["students"][sel_dow] = _sort_student_slots(lst)
+                    _bump_widget_ver()
                     _save_state(state, "학생 시간표를 저장했습니다.")
                     st.rerun()
 
