@@ -629,7 +629,7 @@ def _load_state(force: bool = False) -> dict:
     remote = None
     if sheet_api.is_configured():
         try:
-            remote = sheet_api.get_kv("health")
+            remote = sheet_api.get_kv("health", force=force)
         except Exception as e:
             st.warning(f"구글 시트에서 건강 데이터를 불러오지 못했습니다: {e}")
 
@@ -646,7 +646,12 @@ def _load_state(force: bool = False) -> dict:
     return state
 
 
-def _save_state(state: dict, msg: str = "건강 기록이 구글 시트에 저장되었습니다.", quiet: bool = False):
+def _save_state(
+    state: dict,
+    msg: str = "건강 기록이 구글 시트에 저장되었습니다.",
+    quiet: bool = False,
+    background: bool = False,
+) -> bool:
     # 아무 기록도 없는 빈 날짜는 정리해서 시트/일간요약 오염 방지
     clean_logs = {
         d_str: l for d_str, l in (state.get("dailyLogs") or {}).items()
@@ -656,36 +661,44 @@ def _save_state(state: dict, msg: str = "건강 기록이 구글 시트에 저�
     state["updatedAt"] = int(time.time() * 1000)
     st.session_state["health_state"] = state
     if sheet_api.is_configured():
+        daily_rows = []
+        for d_str in sorted(clean_logs.keys(), reverse=True):
+            l = _peek_day_log(state, d_str)
+            ev = _evaluate_day(state, d_str)
+            s_stat = _sleep_stats(state, d_str)
+            ex_s = _exercise_stats(state, d_str)
+            c_cnt = int(l.get("cigars", 0) or 0)
+            r_cnt = int(l.get("cigarillos", 0) or 0)
+            smoke_lbl = "0" if (c_cnt == 0 and r_cnt == 0) else f"시가 {c_cnt} / 릴로 {r_cnt}"
+            ex_lbl = f"{ex_s['done']}/{ex_s['total']} ({ex_s['minutes']}분)"
+            daily_rows.append([
+                d_str,
+                ev["total"],
+                ev["grade"],
+                s_stat["totalMin"],
+                len(l.get("meals", [])),
+                smoke_lbl,
+                ex_lbl,
+                l.get("memo", ""),
+            ])
+        if background:
+            sheet_api.set_health_async(state, daily_rows)
+            if not quiet:
+                st.toast(f"⚡ {msg}")
+            return True
         try:
-            daily_rows = []
-            for d_str in sorted(clean_logs.keys(), reverse=True):
-                l = _peek_day_log(state, d_str)
-                ev = _evaluate_day(state, d_str)
-                s_stat = _sleep_stats(state, d_str)
-                ex_s = _exercise_stats(state, d_str)
-                c_cnt = int(l.get("cigars", 0) or 0)
-                r_cnt = int(l.get("cigarillos", 0) or 0)
-                smoke_lbl = "0" if (c_cnt == 0 and r_cnt == 0) else f"시가 {c_cnt} / 릴로 {r_cnt}"
-                ex_lbl = f"{ex_s['done']}/{ex_s['total']} ({ex_s['minutes']}분)"
-                daily_rows.append([
-                    d_str,
-                    ev["total"],
-                    ev["grade"],
-                    s_stat["totalMin"],
-                    len(l.get("meals", [])),
-                    smoke_lbl,
-                    ex_lbl,
-                    l.get("memo", ""),
-                ])
             sheet_api.set_health(state, daily_rows)
             if not quiet:
                 st.toast(f"☁️ {msg}")
+            return True
         except Exception as e:
             if not quiet:
                 st.error(f"시트 저장 실패: {e}")
+            return False
     else:
         if not quiet:
             st.toast("로컬 세션에 저장되었습니다.")
+        return True
 
 
 # -------------------- 날짜 이동 콜백 --------------------
@@ -717,15 +730,23 @@ def render():
             _load_state(force=True)
             st.rerun()
 
-    tab_daily, tab_trend, tab_weight, tab_checkup = st.tabs([
-        "📋 일간 기록 & 100점 평가",
-        "📊 추이 & 월간 기록표",
-        "⚖️ 체중 관리",
-        "🩺 건강검진 & 백업",
-    ])
+    hv_tab_labels = {
+        "daily": "📋 일간 기록 & 100점 평가",
+        "trend": "📊 추이 & 월간 기록표",
+        "weight": "⚖️ 체중 관리",
+        "checkup": "🩺 건강검진 & 백업",
+    }
+    active_hv_tab = st.radio(
+        "건강 탭",
+        list(hv_tab_labels.keys()),
+        format_func=lambda k: hv_tab_labels[k],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="health_active_tab",
+    )
 
     # ==================== TAB 1: 일간 기록 ====================
-    with tab_daily:
+    if active_hv_tab == "daily":
         n1, n2, n3, n4, n5 = st.columns([1, 1, 1, 1.8, 3.2])
         n1.button("◀ 어제", key="h_prev", on_click=_cb_shift_health_date, args=(-1,), use_container_width=True)
         n2.button("오늘", key="h_today", on_click=_cb_set_health_date, args=(today_d,), use_container_width=True)
@@ -802,13 +823,13 @@ def render():
                     if ca1.button("➖", key=f"cig_m_{sel_str}", use_container_width=True):
                         wlog = _ensure_day_log(state, sel_str)
                         wlog["cigars"] = max(0, cigars - 1)
-                        _save_state(state, f"시가 {wlog['cigars']}개비로 저장했습니다.")
+                        _save_state(state, f"시가 {wlog['cigars']}개비로 저장했습니다.", background=True)
                         st.rerun()
                     ca2.markdown(f"<div style='text-align:center;font-weight:700;padding-top:6px'>{cigars}개비</div>", unsafe_allow_html=True)
                     if ca3.button("➕", key=f"cig_p_{sel_str}", use_container_width=True):
                         wlog = _ensure_day_log(state, sel_str)
                         wlog["cigars"] = cigars + 1
-                        _save_state(state, f"시가 {wlog['cigars']}개비로 저장했습니다.")
+                        _save_state(state, f"시가 {wlog['cigars']}개비로 저장했습니다.", background=True)
                         st.rerun()
 
                 with sc_b:
@@ -817,13 +838,13 @@ def render():
                     if cb1.button("➖", key=f"cgr_m_{sel_str}", use_container_width=True):
                         wlog = _ensure_day_log(state, sel_str)
                         wlog["cigarillos"] = max(0, cigarillos - 1)
-                        _save_state(state, f"시가릴로 {wlog['cigarillos']}개비로 저장했습니다.")
+                        _save_state(state, f"시가릴로 {wlog['cigarillos']}개비로 저장했습니다.", background=True)
                         st.rerun()
                     cb2.markdown(f"<div style='text-align:center;font-weight:700;padding-top:6px'>{cigarillos}개비</div>", unsafe_allow_html=True)
                     if cb3.button("➕", key=f"cgr_p_{sel_str}", use_container_width=True):
                         wlog = _ensure_day_log(state, sel_str)
                         wlog["cigarillos"] = cigarillos + 1
-                        _save_state(state, f"시가릴로 {wlog['cigarillos']}개비로 저장했습니다.")
+                        _save_state(state, f"시가릴로 {wlog['cigarillos']}개비로 저장했습니다.", background=True)
                         st.rerun()
 
                 cm1, cm2 = st.columns([4.2, 1.2])
@@ -889,7 +910,7 @@ def render():
                                 if next_val >= t_sets
                                 else f"💪 '{r['name']}' {next_val}/{t_sets}세트 기록됨"
                             )
-                            _save_state(state, toast_msg)
+                            _save_state(state, toast_msg, background=True)
                             st.rerun()
 
                         prog_hint = f" &nbsp; <span style='letter-spacing:2px;color:#4f46e5;font-weight:700'>{dots}</span>" if (t_sets > 1 and d_sets > 0) else ""
@@ -913,7 +934,7 @@ def render():
                                 ):
                                     wlog = _ensure_day_log(state, sel_str)
                                     wlog["exerciseChecks"][r["id"]] = 0
-                                    _save_state(state, f"'{r['name']}' 완료를 0세트로 되돌렸습니다.")
+                                    _save_state(state, f"'{r['name']}' 완료를 0세트로 되돌렸습니다.", background=True)
                                     st.rerun()
                                 ic.markdown(
                                     f"<div style='padding-top:6px'><s>{html.escape(str(r['name']))} ({html.escape(str(r.get('target', '')))})</s> &nbsp; <code>{html.escape(tag_str)}</code></div>",
@@ -933,7 +954,7 @@ def render():
                             ):
                                 wlog = _ensure_day_log(state, sel_str)
                                 wlog["exerciseChecks"][r["id"]] = 0
-                                _save_state(state, f"'{r['name']}' 완료를 0세트로 되돌렸습니다.")
+                                _save_state(state, f"'{r['name']}' 완료를 0세트로 되돌렸습니다.", background=True)
                                 st.rerun()
                             ic.markdown(
                                 f"<div style='padding-top:6px'><s>{html.escape(str(r['name']))} ({html.escape(str(r.get('target', '')))})</s> &nbsp; <code>{html.escape(tag_str)}</code></div>",
@@ -1001,7 +1022,7 @@ def render():
                             "quality": "auto" if is_fast else q_qual,
                             "note": "",
                         })
-                        _save_state(state, f"'{q_menu}' 식단 기록을 저장했습니다.")
+                        _save_state(state, f"'{q_menu}' 식단 기록을 저장했습니다.", background=True)
                         st.rerun()
 
                 st.divider()
@@ -1017,7 +1038,7 @@ def render():
                         if mc2.button("🔄", key=f"tog_meal_{sel_str}_{orig_idx}", help="클린(🟢)→일반(🟡)→주의(🔴) 등급 수동 전환", use_container_width=True):
                             wlog = _ensure_day_log(state, sel_str)
                             wlog["meals"][orig_idx]["quality"] = cycle_next.get(g_code, "clean")
-                            _save_state(state, "식사 등급을 변경했습니다.")
+                            _save_state(state, "식사 등급을 변경했습니다.", background=True)
                             st.rerun()
                     if mc3.button("삭제", key=f"del_meal_{sel_str}_{orig_idx}", use_container_width=True):
                         wlog = _ensure_day_log(state, sel_str)
@@ -1069,7 +1090,7 @@ def render():
                     st.rerun()
 
     # ==================== TAB 2: 추이 & 기록표 ====================
-    with tab_trend:
+    elif active_hv_tab == "trend":
         dates_14 = [(today_d - timedelta(days=i)).isoformat() for i in range(13, -1, -1)]
         rows = []
         for ds in dates_14:
@@ -1092,7 +1113,7 @@ def render():
         st.dataframe(df.iloc[::-1], use_container_width=True, hide_index=True)
 
     # ==================== TAB 3: 체중 관리 ====================
-    with tab_weight:
+    elif active_hv_tab == "weight":
         with st.form("add_weight_form", clear_on_submit=True):
             c1, c2, c3, c4 = st.columns(4)
             w_date = c1.date_input("측정일", value=today_d)
@@ -1130,7 +1151,7 @@ def render():
                     st.rerun()
 
     # ==================== TAB 4: 검진 & 백업 ====================
-    with tab_checkup:
+    elif active_hv_tab == "checkup":
         with st.expander("➕ 새 건강검진 수치 추가", expanded=False):
             with st.form("add_checkup_form", clear_on_submit=True):
                 c1, c2, c3, c4 = st.columns(4)

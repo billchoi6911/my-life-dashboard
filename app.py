@@ -1,10 +1,5 @@
 import streamlit as st
 import sheet_api
-import calendar_view
-import health_view
-import cigar_view
-import asset_view
-import deposit_view
 
 st.set_page_config(
     page_title="나의 통합 대시보드",
@@ -16,8 +11,8 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    .block-container { padding-top: 2.8rem; padding-bottom: 2rem; }
-    div[data-testid="stRadio"] > div { gap: 0.75rem; }
+    .block-container { padding-top: 2.6rem; padding-bottom: 2rem; }
+    div[data-testid="stRadio"] > div { gap: 0.65rem; flex-wrap: wrap; }
     </style>
     """,
     unsafe_allow_html=True,
@@ -55,7 +50,7 @@ pending_nav = st.session_state.pop("pending_nav_target", None)
 if pending_nav in MENU_ITEMS:
     st.session_state["main_nav_radio"] = pending_nav
 
-col_nav, col_status, col_out = st.columns([6.2, 1.3, 1.0])
+col_nav, col_status, col_out = st.columns([6.0, 1.5, 1.0])
 
 with col_nav:
     selected = st.radio(
@@ -68,7 +63,13 @@ with col_nav:
 
 with col_status:
     if sheet_api.is_configured():
-        st.caption("🟢 시트 양방향 ON")
+        bg_st = sheet_api.get_bg_save_status()
+        if bg_st["lastError"]:
+            st.caption("⚠️ 동기화 재시도 필요")
+        elif bg_st["inflight"] > 0:
+            st.caption("☁️ 백그라운드 저장 중...")
+        else:
+            st.caption("🟢 시트 양방향 ON")
     else:
         st.caption("⚪ Secrets 미설정")
 
@@ -78,16 +79,30 @@ with col_out:
         st.session_state["authenticated"] = False
         st.rerun()
 
+if sheet_api.is_configured():
+    bg_st = sheet_api.get_bg_save_status()
+    if bg_st["lastError"]:
+        ec1, ec2 = st.columns([5.5, 1.2])
+        ec1.warning(f"백그라운드 시트 저장 중 일시 오류가 발생했습니다: {bg_st['lastError']}")
+        if ec2.button("확인", key="clear_bg_err_btn", use_container_width=True):
+            sheet_api.clear_bg_save_error()
+            st.rerun()
+
 st.divider()
 
-# 3. 선택된 뷰 렌더링
+# 3. 선택된 뷰만 지연 import 후 렌더링 (초기 부팅·리부트 시간 단축)
 if selected == "📅 캘린더":
+    import calendar_view
     calendar_view.render()
 elif selected == "🏥 건강":
+    import health_view
     health_view.render()
 elif selected == "🚬 시가샵 관리":
+    import cigar_view
     cigar_view.render()
 elif selected == "📥 입금 자동화":
+    import deposit_view
     deposit_view.render()
 elif selected == "📊 자산 (종합 성과)":
+    import asset_view
     asset_view.render()

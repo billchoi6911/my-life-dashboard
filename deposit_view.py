@@ -773,14 +773,22 @@ def render():
     k3.metric("📚 교재 문자 입금대기", f"{len(waiting_book_reqs)}건", f"재고 {len(books_inv)}권")
     k4.metric("🤖 이번 달 자동 Y 반영", f"{len(auto_this_month)}건", "자동 반영 ON" if cfg.get("autoApplyTuition") else "자동 반영 OFF")
 
-    tab_pending, tab_cards, tab_book_sms, tab_log, tab_cfg, tab_guide = st.tabs([
-        f"⏳ 확인 대기 ({len(pending_list)}건)",
-        f"💳 카드 정산 ({len(card_pending_list)}건)",
-        f"📚 교재 문자 예약 ({len(waiting_book_reqs)}건)",
-        f"✅ 처리 로그 ({len(processed_list)}건)",
-        "⚙️ 계좌 · 매핑 · 카드학생",
-        "🧪 테스트 & 📱 MacroDroid 설정",
-    ])
+    dep_tab_labels = {
+        "pending": f"⏳ 확인 대기 ({len(pending_list)}건)",
+        "cards": f"💳 카드 정산 ({len(card_pending_list)}건)",
+        "book_sms": f"📚 교재 문자 예약 ({len(waiting_book_reqs)}건)",
+        "log": f"✅ 처리 로그 ({len(processed_list)}건)",
+        "cfg": "⚙️ 계좌 · 매핑 · 카드학생",
+        "guide": "🧪 테스트 & 📱 MacroDroid 설정",
+    }
+    active_dep_tab = st.radio(
+        "입금 자동화 탭",
+        list(dep_tab_labels.keys()),
+        format_func=lambda k: dep_tab_labels[k],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="dep_active_tab",
+    )
 
     stu_labels = ["— 학생 선택 —"] + [
         f"[{it.get('grade', '-')}] {it['name']} (매월 {it.get('dueDay') or '-'}일 · ₩{_safe_int(it.get('amount', 0)):,})"
@@ -794,7 +802,7 @@ def render():
     # ==========================================================================
     # TAB 1: ⏳ 확인 대기함
     # ==========================================================================
-    with tab_pending:
+    if active_dep_tab == "pending":
         if not pending_list:
             st.success("🎉 현재 확인 대기 중인 입금 알림이 없습니다.")
             st.caption(
@@ -1149,7 +1157,7 @@ def render():
     # ==========================================================================
     # TAB 2: 💳 카드 정산 (수수료 역산 원금 + 카드 결제 학생 1클릭 Y / 외부 정산 확인)
     # ==========================================================================
-    with tab_cards:
+    elif active_dep_tab == "cards":
         if not card_pending_list:
             st.success("🎉 현재 확인 대기 중인 카드 정산 입금이 없습니다.")
             st.caption(
@@ -1371,7 +1379,7 @@ def render():
     # ==========================================================================
     # TAB 2: 📚 교재 문자 예약 (발신 문자 자동 수신 + 빠른 출고 예약/문자 생성)
     # ==========================================================================
-    with tab_book_sms:
+    elif active_dep_tab == "book_sms":
         st.caption(
             "학부모님께 교재비 이체 문자를 보내면 MacroDroid가 자동 파싱해 아래 리스트에 올려둡니다. "
             "이후 책값이 입금되면 학생·금액이 자동 연결되어 `학원` 시트 **`책` 탭 매출 합산 + 재고 행 삭제**까지 1클릭(또는 자동)으로 처리됩니다."
@@ -1532,7 +1540,7 @@ def render():
     # ==========================================================================
     # TAB 3: ✅ 처리 로그 (자동 Y · 교재 매출/재고 · 시가샵 · 카드 정산 로그)
     # ==========================================================================
-    with tab_log:
+    elif active_dep_tab == "log":
         processed = processed_list
         if not processed:
             st.info("처리 완료된 입금 로그가 아직 없습니다.")
@@ -1658,7 +1666,7 @@ def render():
     # ==========================================================================
     # TAB 4: ⚙️ 계좌 · 입금자 매핑 · 규칙
     # ==========================================================================
-    with tab_cfg:
+    elif active_dep_tab == "cfg":
         # 0) 설정 JSON 원클릭 가져오기 / 내보내기 (비공개 시트에 즉시 반영)
         with st.expander("📤 설정 JSON 원클릭 불러오기 · 📥 백업 (계좌 · 학부모 매핑 · 합산예외 · 단골 · 무시 목록 일괄 적용)", expanded=False):
             st.caption("내 PC의 `deposit_config_seed.json`을 업로드하면 모든 규칙이 비공개 구글 시트(`통합_DB`)에 한 번에 적용됩니다.")
@@ -1916,7 +1924,7 @@ def render():
     # ==========================================================================
     # TAB 5: 🧪 테스트 시뮬레이터 & 📱 MacroDroid 설정 가이드
     # ==========================================================================
-    with tab_guide:
+    elif active_dep_tab == "guide":
         with st.container(border=True):
             st.markdown("#### 🧪 1) 은행 입금 알림 테스트 시뮬레이터")
             if "dep_sim_bank_sel" not in st.session_state:

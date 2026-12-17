@@ -206,7 +206,7 @@ def _load_asset_full(force: bool = False) -> dict:
     data = _default_asset_full()
     if sheet_api.is_configured():
         try:
-            remote = sheet_api.get_kv("asset_full")
+            remote = sheet_api.get_kv("asset_full", force=force)
             if isinstance(remote, dict):
                 for section in ("academy", "cigar", "invest"):
                     if isinstance(remote.get(section), dict):
@@ -242,7 +242,7 @@ def _load_books(force: bool = False) -> dict:
     data = {"books": [], "monthlyFlow": [], "sales": []}
     if sheet_api.is_configured():
         try:
-            res = sheet_api.get_books()
+            res = sheet_api.get_books(force=force)
             data["books"] = res.get("books", [])
             data["monthlyFlow"] = res.get("monthlyFlow", [])
             data["sales"] = res.get("sales", [])
@@ -272,7 +272,7 @@ def _load_spend(force: bool = False) -> list[dict]:
     cards = _default_cards()
     if sheet_api.is_configured():
         try:
-            remote = sheet_api.get_kv("spending")
+            remote = sheet_api.get_kv("spending", force=force)
             if isinstance(remote, list) and len(remote) > 0:
                 cards = remote
             elif isinstance(remote, dict):
@@ -315,7 +315,7 @@ def _load_cigar_cashflow(force: bool = False) -> dict:
     }
     if sheet_api.is_configured():
         try:
-            remote = sheet_api.get_cigar_cashflow()
+            remote = sheet_api.get_cigar_cashflow(force=force)
             if isinstance(remote, dict):
                 if remote.get("configured") is False:
                     res_obj["needsSheetId"] = True
@@ -356,7 +356,7 @@ def _load_cigar_live_inv(force: bool = False) -> dict | None:
     inv_summary = None
     if sheet_api.is_configured():
         try:
-            raw_c = sheet_api.get_cigar_inv()
+            raw_c = sheet_api.get_cigar_inv(force=force)
             phys = [r for r in raw_c if not r.get("isIncoming") and _safe_int(r.get("stock", 0)) > 0]
             b_map = {}
             for r in phys:
@@ -427,7 +427,117 @@ def _has_history(data: dict) -> bool:
     )
 
 
+def _ensure_asset_loaded(force: bool = False):
+    """자산 대시보드 5종 데이터를 병렬 1회 왕복으로 동시 로드."""
+    need_inv = force or (not st.session_state.get("cigar_items") and "asset_cigar_live_inv" not in st.session_state)
+    need = {
+        "full": force or ("asset_full" not in st.session_state),
+        "books": force or ("asset_books_data" not in st.session_state),
+        "spend": force or ("asset_spend_cards" not in st.session_state),
+        "cf": force or ("asset_cigar_cf" not in st.session_state),
+        "inv": need_inv,
+    }
+    if not any(need.values()) or not sheet_api.is_configured():
+        return
+
+    specs = {}
+    if need["full"]:
+        specs["full"] = ("kv", "asset_full")
+    if need["books"]:
+        specs["books"] = ("books", None)
+    if need["spend"]:
+        specs["spend"] = ("kv", "spending")
+    if need["cf"]:
+        specs["cf"] = ("cigar_cashflow", None)
+    if need["inv"]:
+        specs["inv"] = ("cigar_inv_bundle", None)
+
+    res_map = sheet_api.fetch_parallel(specs, force=force)
+
+    if need["full"]:
+        data = _default_asset_full()
+        r = res_map.get("full") or {}
+        if r.get("ok") and isinstance(r.get("data"), dict):
+            remote = r["data"]
+            for section in ("academy", "cigar", "invest"):
+                if isinstance(remote.get(section), dict):
+                    data[section].update(remote[section])
+            if remote.get("updatedAt"):
+                data["updatedAt"] = remote["updatedAt"]
+        elif not r.get("ok"):
+            st.warning(f"구글 시트에서 자산 기록을 불러오지 못했습니다: {r.get('error', '')}")
+        st.session_state["asset_full"] = data
+        if force:
+            _bump_reload_ver()
+
+    if need["books"]:
+        b_data = {"books": [], "monthlyFlow": [], "sales": []}
+        r = res_map.get("books") or {}
+        if r.get("ok") and isinstance(r.get("data"), dict):
+            b_data["books"] = r["data"].get("books", [])
+            b_data["monthlyFlow"] = r["data"].get("monthlyFlow", [])
+            b_data["sales"] = r["data"].get("sales", [])
+        elif not r.get("ok"):
+            st.warning(f"학원 '책' 탭 불러오기 실패: {r.get('error', '')}")
+        st.session_state["asset_books_data"] = b_data
+
+    if need["spend"]:
+        cards = _default_cards()
+        r = res_map.get("spend") or {}
+        if r.get("ok"):
+            remote = r.get("data")
+            if isinstance(remote, list) and len(remote) > 0:
+                cards = remote
+            elif isinstance(remote, dict):
+                for c in cards:
+                    if c["id"] in remote:
+                        c["amount"] = _safe_int(remote[c["id"]], 0)
+        elif not r.get("ok"):
+            st.warning(f"카드 실적 불러오기 실패: {r.get('error', '')}")
+        st.session_state["asset_spend_cards"] = cards
+        if force:
+            _bump_spend_ver()
+
+    if need["cf"]:
+        res_obj = {"live": False, "needsUpdate": False, "needsSheetId": False, "error": ""}
+        r = res_map.get("cf") or {}
+        if r.get("ok") and isinstance(r.get("data"), dict):
+            remote = r["data"]
+            if remote.get("configured") is False:
+                res_obj["needsSheetId"] = True
+                res_obj["error"] = str(remote.get("error", ""))
+            else:
+                res_obj.update(remote)
+                res_obj["live"] = True
+        elif not r.get("ok"):
+            err_s = str(r.get("error", ""))
+            res_obj["error"] = err_s
+            if "Unknown action" in err_s:
+                res_obj["needsUpdate"] = True
+        st.session_state["asset_cigar_cf"] = res_obj
+
+    if need["inv"]:
+        inv_summary = None
+        r = res_map.get("inv") or {}
+        if r.get("ok") and isinstance(r.get("data"), dict):
+            raw_c = r["data"].get("items", []) or []
+            phys = [x for x in raw_c if not x.get("isIncoming") and _safe_int(x.get("stock", 0)) > 0]
+            b_map = {}
+            for x in phys:
+                br = _safe_str(x.get("brand")) or "기타"
+                b_map[br] = b_map.get(br, 0) + _safe_int(x.get("stock", 0)) * _safe_int(x.get("price", 0))
+            top_b = [{"브랜드": k, "금액": v} for k, v in sorted(b_map.items(), key=lambda kv: -kv[1])[:10]]
+            inv_summary = {
+                "invTotalVal": sum(_safe_int(x.get("stock", 0)) * _safe_int(x.get("price", 0)) for x in phys),
+                "invKinds": len(phys),
+                "invUnits": sum(_safe_int(x.get("stock", 0)) for x in phys),
+                "brands": top_b,
+            }
+        st.session_state["asset_cigar_live_inv"] = inv_summary
+
+
 def render():
+    _ensure_asset_loaded(force=False)
     data = _load_asset_full()
     books_data = _load_books()
     cards = _load_spend()
@@ -443,12 +553,8 @@ def render():
         st.subheader("📊 자산 · 학원 · 시가샵 · 투자 · 소비 통합 대시보드")
     with h2:
         if st.button("🔄 전체 새로고침", key="asset_refresh_all", use_container_width=True):
-            _load_asset_full(force=True)
-            _load_books(force=True)
-            _load_spend(force=True)
-            _load_cigar_cashflow(force=True)
             st.session_state.pop("cigar_items", None)
-            _load_cigar_live_inv(force=True)
+            _ensure_asset_loaded(force=True)
             st.rerun()
 
     if not _has_history(data):
@@ -457,18 +563,26 @@ def render():
             "아래 **`🌐 총괄`** 탭의 **[📤 기존 자산 기록 JSON 복원]**에서 `asset_history_seed.json` 파일을 한 번만 업로드하면 모든 과거 기록이 비공개 구글 시트에 즉시 저장됩니다."
         )
 
-    tab_ov, tab_acad, tab_cigar, tab_inv, tab_spend = st.tabs([
-        "🌐 총괄",
-        "🏫 학원 (매출·교재)",
-        "🚬 시가샵 (현금흐름)",
-        "📈 투자 (계좌·CFD)",
-        "💳 소비 (9카드)",
-    ])
+    av_tab_labels = {
+        "ov": "🌐 총괄",
+        "acad": "🏫 학원 (매출·교재)",
+        "cigar": "🚬 시가샵 (현금흐름)",
+        "inv": "📈 투자 (계좌·CFD)",
+        "spend": "💳 소비 (9카드)",
+    }
+    active_av_tab = st.radio(
+        "자산 탭",
+        list(av_tab_labels.keys()),
+        format_func=lambda k: av_tab_labels[k],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="asset_active_tab",
+    )
 
     # ==========================================================================
     # TAB 1: 🌐 총괄 (Overview + JSON 복원/백업)
     # ==========================================================================
-    with tab_ov:
+    if active_av_tab == "ov":
         acad_y = data["academy"].get("yearly", [])
         acad_total = sum(_safe_int(r.get("t", 0)) + _safe_int(r.get("s", 0)) + _safe_int(r.get("c", 0)) for r in acad_y)
         acad_2026_m = data["academy"].get("monthly2026", [])
@@ -567,10 +681,17 @@ def render():
     # ==========================================================================
     # TAB 2: 🏫 학원 (매출·공과금·시뮬레이터 + 교재 재고 '책' 탭 양방향)
     # ==========================================================================
-    with tab_acad:
-        sub_a1, sub_a2 = st.tabs(["📈 학원 매출·공과금 & 시뮬레이터", "📚 교재 재고 (`책` 탭 양방향)"])
+    elif active_av_tab == "acad":
+        acad_sub = st.radio(
+            "학원 서브탭",
+            ["rev", "books"],
+            format_func=lambda k: {"rev": "📈 학원 매출·공과금 & 시뮬레이터", "books": "📚 교재 재고 (`책` 탭 양방향)"}[k],
+            horizontal=True,
+            label_visibility="collapsed",
+            key="asset_acad_subtab",
+        )
 
-        with sub_a1:
+        if acad_sub == "rev":
             acad_y = data["academy"].get("yearly", [])
             acad_m = data["academy"].get("monthly2026", [])
             acad_u = data["academy"].get("utilities", [])
@@ -687,7 +808,7 @@ def render():
                 sm3.metric("순이익률", f"{margin:.1f}%")
                 sm4.metric("손익분기 원생 수", f"{bep_stu:.1f}명")
 
-        with sub_a2:
+        elif acad_sub == "books":
             books = books_data.get("books", [])
             sales = books_data.get("sales", [])
 
@@ -778,7 +899,7 @@ def render():
     # ==========================================================================
     # TAB 3: 🚬 시가샵 (실시간 매출·매입·현금흐름·브랜드·시뮬레이터)
     # ==========================================================================
-    with tab_cigar:
+    elif active_av_tab == "cigar":
         cg = data["cigar"]
 
         # 실시간 연동 상태 배너
@@ -953,7 +1074,7 @@ def render():
     # ==========================================================================
     # TAB 4: 📈 투자 (연도별·월별 · 계좌별 TOP · CFD · 보유종목 · 입출금)
     # ==========================================================================
-    with tab_inv:
+    elif active_av_tab == "inv":
         inv = data["invest"]
         inc_cfd = st.radio(
             "손익 집계 기준",
@@ -983,15 +1104,23 @@ def render():
         ik3.metric("2026 CFD 손익", _fmt_sign_krw(cfd_26))
         ik4.metric("등록 보유종목 매입액", _fmt_krw(hold_val), f"{len(holdings)}종목")
 
-        sub_i1, sub_i2, sub_i3, sub_i4 = st.tabs([
-            "📅 연도별·월별 손익",
-            "🏆 계좌별 TOP 승자·패자",
-            "⚡ CFD (월별 USD·종목별)",
-            "💼 보유종목·입출금·메모",
-        ])
+        inv_sub_labels = {
+            "pnl": "📅 연도별·월별 손익",
+            "top": "🏆 계좌별 TOP 승자·패자",
+            "cfd": "⚡ CFD (월별 USD·종목별)",
+            "hold": "💼 보유종목·입출금·메모",
+        }
+        inv_sub = st.radio(
+            "투자 서브탭",
+            list(inv_sub_labels.keys()),
+            format_func=lambda k: inv_sub_labels[k],
+            horizontal=True,
+            label_visibility="collapsed",
+            key="asset_inv_subtab",
+        )
 
         # --- 투자 서브탭 1: 연도별·월별 손익 ---
-        with sub_i1:
+        if inv_sub == "pnl":
             if annual:
                 df_ann = pd.DataFrame(annual)
                 col_pnl = "all" if inc_cfd else "spot"
@@ -1087,7 +1216,7 @@ def render():
                         st.rerun()
 
         # --- 투자 서브탭 2: 계좌별 TOP 승자·패자 ---
-        with sub_i2:
+        elif inv_sub == "top":
             top_map = inv.get("topStocks", {})
             if not top_map:
                 st.info("계좌별 TOP 종목 데이터가 없습니다.")
@@ -1119,7 +1248,7 @@ def render():
                 st.dataframe(pd.DataFrame(accts), use_container_width=True, hide_index=True)
 
         # --- 투자 서브탭 3: CFD 월별 USD & 종목별 ---
-        with sub_i3:
+        elif inv_sub == "cfd":
             cfd_m = inv.get("cfdMonthlyUsd", [])
             cfd_s = inv.get("cfdSymbols", [])
 
@@ -1146,7 +1275,7 @@ def render():
                 st.info("CFD 종목별 손익 기록이 없습니다.")
 
         # --- 투자 서브탭 4: 보유종목 · 타사대체 · 키움 입출금 · 운용메모 ---
-        with sub_i4:
+        elif inv_sub == "hold":
             st.markdown("#### 💼 현재 보유 종목 현황 (직접 수정·추가 가능)")
             df_h = pd.DataFrame(holdings) if holdings else pd.DataFrame(columns=["계좌", "종목명", "수량", "매입금액", "기준일"])
             ed_h = st.data_editor(df_h, num_rows="dynamic", use_container_width=True, hide_index=True, key=f"ed_inv_holdings_{reload_ver}")
@@ -1201,7 +1330,7 @@ def render():
     # ==========================================================================
     # TAB 5: 💳 소비 (9카드 실적 관리)
     # ==========================================================================
-    with tab_spend:
+    elif active_av_tab == "spend":
         total_spend = sum(_safe_int(c.get("amount", 0)) for c in cards)
         total_goal = sum(_safe_int(c.get("goal", 0)) for c in cards if not c.get("noMin"))
 

@@ -115,6 +115,61 @@ def _bump_widget_ver():
     st.session_state["cal_widget_ver"] = int(st.session_state.get("cal_widget_ver", 0)) + 1
 
 
+def _ensure_calendar_loaded(year: int, force: bool = False):
+    """캘린더 상태 + 당해 학원비 납부내역을 병렬 1회 왕복으로 동시 로드."""
+    t_cache = st.session_state.setdefault("cal_tuition_cache", {})
+    need_cal = force or ("cal_state" not in st.session_state)
+    need_tui = force or (year not in t_cache)
+    if not need_cal and not need_tui:
+        return
+    if not sheet_api.is_configured():
+        st.session_state.setdefault("cal_state", _default_state())
+        t_cache.setdefault(year, {
+            "year": year, "sheetName": f"납부내역({year})", "exists": False,
+            "items": [], "error": "", "needsAppsScriptUpdate": False,
+        })
+        return
+
+    specs = {}
+    if need_cal:
+        specs["calendar"] = ("kv", "calendar")
+    if need_tui:
+        specs["tuition"] = ("tuition", int(year))
+
+    res_map = sheet_api.fetch_parallel(specs, force=force)
+    if need_cal:
+        c_res = res_map.get("calendar") or {}
+        if c_res.get("ok"):
+            st.session_state["cal_state"] = _normalize_state(c_res.get("data"))
+        else:
+            st.warning(f"구글 시트에서 캘린더 데이터를 불러오지 못했습니다: {c_res.get('error', '')}")
+            st.session_state.setdefault("cal_state", _default_state())
+        if force:
+            _bump_widget_ver()
+
+    if need_tui:
+        t_res = res_map.get("tuition") or {}
+        bundle = {
+            "year": year,
+            "sheetName": f"납부내역({year})",
+            "exists": False,
+            "items": [],
+            "error": "",
+            "needsAppsScriptUpdate": False,
+        }
+        if t_res.get("ok") and isinstance(t_res.get("data"), dict):
+            d = t_res["data"]
+            bundle["exists"] = bool(d.get("exists", False))
+            bundle["sheetName"] = d.get("sheetName", f"납부내역({year})")
+            bundle["items"] = d.get("items", []) or []
+        elif not t_res.get("ok"):
+            err_s = str(t_res.get("error", ""))
+            bundle["error"] = err_s
+            if "Unknown action" in err_s:
+                bundle["needsAppsScriptUpdate"] = True
+        t_cache[year] = bundle
+
+
 def _load_state(force: bool = False) -> dict:
     if "cal_state" in st.session_state and not force:
         return st.session_state["cal_state"]
@@ -122,7 +177,7 @@ def _load_state(force: bool = False) -> dict:
     remote = None
     if sheet_api.is_configured():
         try:
-            remote = sheet_api.get_kv("calendar")
+            remote = sheet_api.get_kv("calendar", force=force)
         except Exception as e:
             st.warning(f"구글 시트에서 캘린더 데이터를 불러오지 못했습니다: {e}")
 
@@ -133,17 +188,24 @@ def _load_state(force: bool = False) -> dict:
     return state
 
 
-def _save_state(state: dict, msg: str = "구글 시트에 저장되었습니다."):
+def _save_state(state: dict, msg: str = "구글 시트에 저장되었습니다.", background: bool = False) -> bool:
     state["updatedAt"] = int(time.time() * 1000)
     st.session_state["cal_state"] = state
     if sheet_api.is_configured():
+        if background:
+            sheet_api.set_kv_async("calendar", state)
+            st.toast(f"⚡ {msg}")
+            return True
         try:
             sheet_api.set_kv("calendar", state)
             st.toast(f"☁️ {msg}")
+            return True
         except Exception as e:
             st.error(f"시트 저장 실패: {e}")
+            return False
     else:
         st.toast("로컬 세션에 저장되었습니다. (Secrets 미설정)")
+        return True
 
 
 # ==================== 학원비 납부내역(YYYY) 시트 연동 ====================
@@ -162,7 +224,7 @@ def _load_tuition(year: int, force: bool = False) -> dict:
     }
     if sheet_api.is_configured():
         try:
-            res = sheet_api.get_tuition(year)
+            res = sheet_api.get_tuition(year, force=force)
             bundle["exists"] = bool(res.get("exists", False))
             bundle["sheetName"] = res.get("sheetName", f"납부내역({year})")
             bundle["items"] = res.get("items", []) or []
@@ -828,8 +890,10 @@ def _cb_shift_today(delta_days: int):
     st.session_state["cal_sel_date"] = cur + timedelta(days=delta_days)
 
 
-def _cb_set_today(target_d: date, toast_msg: str | None = None):
+def _cb_set_today(target_d: date, toast_msg: str | None = None, switch_today: bool = False):
     st.session_state["cal_sel_date"] = target_d
+    if switch_today:
+        st.session_state["cal_active_tab"] = "today"
     if toast_msg:
         st.session_state["cal_pending_toast"] = toast_msg
 
@@ -1167,7 +1231,7 @@ def _render_daily_timetable_card(
                 )
 
         if changed_rt:
-            _save_state(state, "매일 시간표 완료 체크가 저장되었습니다.")
+            _save_state(state, "매일 시간표 완료 체크가 저장되었습니다.", background=True)
             st.rerun()
 
         st.caption("💡 매일 시간표 전체 수정·삭제는 **[⚙️ 시간표·데이터 관리]** 탭에서 표로 한 번에 편집할 수 있습니다.")
@@ -1302,7 +1366,7 @@ def _render_academy_mode_card(
                                 st.rerun()
 
                 if changed_stu:
-                    _save_state(state, "출석/프린트 체크가 저장되었습니다.")
+                    _save_state(state, "출석/프린트 체크가 저장되었습니다.", background=True)
                     st.rerun()
 
             with right_mk:
@@ -1474,9 +1538,10 @@ def _move_student_slot(
 
 
 def render():
-    state = _load_state()
     now = _now_kst()
     today_d = now.date()
+    _ensure_calendar_loaded(today_d.year, force=False)
+    state = _load_state()
 
     if "cal_sel_date" not in st.session_state:
         st.session_state["cal_sel_date"] = today_d
@@ -1493,7 +1558,6 @@ def render():
 
     wver = st.session_state["cal_widget_ver"]
 
-    # 현재 연도 학원비 납부내역 로드
     cur_tuition = _load_tuition(today_d.year)
     overdue_list = _collect_overdue_tuition(cur_tuition, today_d)
 
@@ -1502,9 +1566,8 @@ def render():
         st.subheader("📅 나의 D-Day & 학원·금융 캘린더")
     with h2:
         if st.button("🔄 시트 새로고침", key="cal_refresh", use_container_width=True):
-            _load_state(force=True)
             st.session_state["cal_tuition_cache"] = {}
-            _load_tuition(today_d.year, force=True)
+            _ensure_calendar_loaded(today_d.year, force=True)
             st.rerun()
 
     if cur_tuition.get("needsAppsScriptUpdate"):
@@ -1520,18 +1583,26 @@ def render():
     ]
     voucher_tab_lbl = f"🎫 상품권 교환 ({len(v_pending_all)}건)" if v_pending_all else "🎫 상품권 교환"
 
-    tab_today, tab_month, tab_tuition, tab_voucher, tab_dday, tab_fin, tab_cfg = st.tabs([
-        "⏰ 오늘",
-        "📆 월간 달력",
-        tuition_tab_lbl,
-        voucher_tab_lbl,
-        f"⏳ D-Day ({len(state['personal'])})",
-        f"📈 금융 ({len(state['finance'])})",
-        "⚙️ 시간표·데이터 관리",
-    ])
+    cal_tab_labels = {
+        "today": "⏰ 오늘",
+        "month": "📆 월간 달력",
+        "tuition": tuition_tab_lbl,
+        "voucher": voucher_tab_lbl,
+        "dday": f"⏳ D-Day ({len(state['personal'])})",
+        "fin": f"📈 금융 ({len(state['finance'])})",
+        "cfg": "⚙️ 시간표·데이터 관리",
+    }
+    active_cal_tab = st.radio(
+        "캘린더 탭",
+        list(cal_tab_labels.keys()),
+        format_func=lambda k: cal_tab_labels[k],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="cal_active_tab",
+    )
 
     # ==================== TAB 1: 오늘 ====================
-    with tab_today:
+    if active_cal_tab == "today":
         n1, n2, n3, n4, n5 = st.columns([1, 1, 1, 1.6, 3.4])
         n1.button("◀ 어제", key="cal_prev", on_click=_cb_shift_today, args=(-1,), use_container_width=True)
         n2.button("오늘", key="cal_today_btn", on_click=_cb_set_today, args=(today_d,), use_container_width=True)
@@ -1770,7 +1841,7 @@ def render():
                                     ev["completedMonths"] = cm
                                 else:
                                     ev["done"] = new_val
-                                _save_state(state, "일정 완료 상태를 저장했습니다.")
+                                _save_state(state, "일정 완료 상태를 저장했습니다.", background=True)
                                 st.rerun()
                         else:
                             cat_lbl = FIN_CATS.get(ev.get("category", ""), "📈 금융")
@@ -1784,7 +1855,7 @@ def render():
             _render_academy_mode_card(state, sel_d, sel_str, js_dow, today_d, wver, is_top=False)
 
     # ==================== TAB 2: 월간 달력 ====================
-    with tab_month:
+    elif active_cal_tab == "month":
         vy, vm = st.session_state["cal_view_ym"]
         month_tuition = _load_tuition(vy)
 
@@ -1844,7 +1915,7 @@ def render():
                     "⏰ 이 날짜 [오늘] 탭에 띄우기",
                     key="mcal_jump_today",
                     on_click=_cb_set_today,
-                    args=(inspect_d, f"'{inspect_d.isoformat()}' 날짜로 맞췄습니다. 상단 [⏰ 오늘] 탭을 확인하세요!"),
+                    args=(inspect_d, f"'{inspect_d.isoformat()}' 날짜로 이동했습니다.", True),
                     use_container_width=True,
                 )
 
@@ -1897,7 +1968,7 @@ def render():
                         st.markdown(f"• {strike}**{item['label']}**{strike}{det}")
 
     # ==================== TAB 3: 💰 원비 납부 (시트 양방향 Y/X) ====================
-    with tab_tuition:
+    elif active_cal_tab == "tuition":
         tc1, tc2, tc3 = st.columns([1.4, 1.4, 3.2])
         t_year = tc1.number_input("연도", min_value=2024, max_value=2035, value=today_d.year, step=1, key="tui_year")
         t_month = tc2.selectbox("월 선택", list(range(1, 13)), index=today_d.month - 1, format_func=lambda m: f"{m}월", key="tui_month")
@@ -1986,7 +2057,7 @@ def render():
                             )
 
     # ==================== TAB 4: 🎫 상품권 교환 ====================
-    with tab_voucher:
+    elif active_cal_tab == "voucher":
         vouchers = state.setdefault("vouchers", [])
         def_ym = _voucher_default_month(vouchers, today_d)
 
@@ -2193,7 +2264,7 @@ def render():
                         st.rerun()
 
     # ==================== TAB 5: D-Day ====================
-    with tab_dday:
+    elif active_cal_tab == "dday":
         with st.expander("➕ 새 내 일정 (D-Day) 추가", expanded=False):
             with st.form("add_personal_form", clear_on_submit=True):
                 p_title = st.text_input("일정 제목")
@@ -2268,7 +2339,7 @@ def render():
                         st.rerun()
 
     # ==================== TAB 5: 금융 ====================
-    with tab_fin:
+    elif active_cal_tab == "fin":
         with st.expander("➕ 새 금융 일정 추가", expanded=False):
             with st.form("add_fin_form", clear_on_submit=True):
                 f_title = st.text_input("금융 일정 제목")
@@ -2316,7 +2387,7 @@ def render():
                         st.rerun()
 
     # ==================== TAB 6: 설정 (시간표 · 백업/복원) ====================
-    with tab_cfg:
+    elif active_cal_tab == "cfg":
         st.markdown("#### 🗓️ 평상시 매일 시간표 관리 (학원 이외 시간 상단 표시)")
         st.caption(
             "학원 시간 이외에는 이 매일 시간표가 `[⏰ 오늘]` 탭 맨 위에 자동으로 표시됩니다. "
@@ -2437,65 +2508,70 @@ def render():
                 sc1.markdown(f"**{slot_t}** — {', '.join(slot_names)}")
 
                 with sc2.popover("✏️ 수정", use_container_width=True):
-                    with st.form(f"edit_slot_form_{sel_dow}_{slot_t}_{idx_s}_{wver}"):
-                        ed_t = st.text_input("시간 (예: 1700)", value=slot_t)
+                    with st.form(f"edit_slot_form_{sel_dow}_{idx_s}_{wver}"):
+                        ed_t = st.text_input("시간 (예: 1700)", value=slot_t, key=f"ed_st_t_{sel_dow}_{idx_s}_{wver}")
                         ed_names = st.text_input(
                             "학생 이름 (쉼표로 구분 · 비우면 삭제)",
                             value=", ".join(slot_names),
+                            key=f"ed_st_n_{sel_dow}_{idx_s}_{wver}",
                         )
                         if st.form_submit_button("💾 수정 저장", type="primary", use_container_width=True):
                             ok_ed, msg_ed = _update_student_slot(state, sel_dow, slot_t, ed_t, ed_names)
                             if ok_ed:
-                                _bump_widget_ver()
-                                _save_state(state, msg_ed)
-                                st.rerun()
+                                if _save_state(state, msg_ed):
+                                    _bump_widget_ver()
+                                    st.rerun()
                             else:
                                 st.error(msg_ed)
 
-                if sc3.button("삭제", key=f"del_slot_{sel_dow}_{slot_t}_{idx_s}", use_container_width=True):
+                if sc3.button("삭제", key=f"del_slot_{sel_dow}_{idx_s}_{wver}", use_container_width=True):
                     state["students"][sel_dow] = [x for x in cur_slots if x.get("time") != slot_t]
-                    _bump_widget_ver()
-                    _save_state(state, f"{JS_DOW_LABELS[sel_dow]} {slot_t} 시간대를 삭제했습니다.")
-                    st.rerun()
+                    if _save_state(state, f"{JS_DOW_LABELS[sel_dow]} {slot_t} 시간대를 삭제했습니다."):
+                        _bump_widget_ver()
+                        st.rerun()
 
-            # 학생 1명 빠른 시간·요일 이동 (기존 시간대 전체 삭제 없이 한 명만 쏙 이동)
+            # 학생 1명 빠른 시간·요일 이동 (학생 선택을 폼 바깥에 두어 첫 클릭부터 정확하게 반영)
             move_entries = []
             for s in cur_slots:
                 for nm in s.get("names", []):
                     move_entries.append((s.get("time", ""), nm))
 
             if move_entries:
-                with st.form(f"move_single_stu_{sel_dow}_{wver}", clear_on_submit=False):
+                with st.container(border=True):
                     st.markdown("**🔀 학생 1명 빠른 시간·요일 이동**")
                     mv1, mv2, mv3, mv4 = st.columns([2.2, 1.4, 1.4, 1.2])
                     pick_idx = mv1.selectbox(
                         "이동할 학생",
                         options=list(range(len(move_entries))),
                         format_func=lambda i: f"{move_entries[i][1]} (현재 {move_entries[i][0]})",
+                        key=f"mv_stu_pick_{sel_dow}_{wver}",
                     )
                     dst_dow = mv2.selectbox(
                         "이동할 요일",
                         options=dow_keys,
                         index=dow_keys.index(sel_dow),
                         format_func=lambda k: JS_DOW_LABELS[k],
+                        key=f"mv_stu_dow_{sel_dow}_{wver}",
                     )
                     dst_time_in = mv3.text_input(
                         "이동할 시간 (예: 1830)",
-                        value=move_entries[pick_idx][0],
+                        value="",
+                        placeholder=f"현재 {move_entries[pick_idx][0]}",
+                        key=f"mv_stu_time_{sel_dow}_{wver}",
                     )
                     with mv4:
                         st.write("")
                         st.write("")
-                        do_move = st.form_submit_button("🔀 이동 적용", type="primary", use_container_width=True)
-                    if do_move:
-                        src_t_mv, stu_mv = move_entries[pick_idx]
-                        ok_mv, msg_mv = _move_student_slot(state, sel_dow, src_t_mv, stu_mv, dst_dow, dst_time_in)
-                        if ok_mv:
-                            _bump_widget_ver()
-                            _save_state(state, msg_mv)
-                            st.rerun()
-                        else:
-                            st.error(msg_mv)
+                        if st.button("🔀 이동 적용", type="primary", key=f"mv_stu_btn_{sel_dow}_{wver}", use_container_width=True):
+                            src_t_mv, stu_mv = move_entries[pick_idx]
+                            target_t_raw = dst_time_in.strip() or src_t_mv
+                            ok_mv, msg_mv = _move_student_slot(state, sel_dow, src_t_mv, stu_mv, dst_dow, target_t_raw)
+                            if ok_mv:
+                                if _save_state(state, msg_mv):
+                                    _bump_widget_ver()
+                                    st.rerun()
+                            else:
+                                st.error(msg_mv)
 
         with st.form(f"add_stu_slot_{sel_dow}_{wver}", clear_on_submit=True):
             st.markdown("**➕ 학생 시간대 추가**")
@@ -2515,9 +2591,9 @@ def render():
                     else:
                         lst.append({"time": norm_st, "names": names})
                     state["students"][sel_dow] = _sort_student_slots(lst)
-                    _bump_widget_ver()
-                    _save_state(state, "학생 시간표를 저장했습니다.")
-                    st.rerun()
+                    if _save_state(state, "학생 시간표를 저장했습니다."):
+                        _bump_widget_ver()
+                        st.rerun()
 
         st.divider()
         st.markdown("#### 💾 JSON 백업 / 복원")

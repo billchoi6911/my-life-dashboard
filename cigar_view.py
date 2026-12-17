@@ -163,7 +163,7 @@ def _load_thresholds(force: bool = False) -> dict:
     th = dict(DEFAULT_THRESHOLDS)
     if sheet_api.is_configured():
         try:
-            remote = sheet_api.get_kv("cigar_thresholds")
+            remote = sheet_api.get_kv("cigar_thresholds", force=force)
             if isinstance(remote, dict):
                 for k in th:
                     if k in remote and remote[k] is not None:
@@ -195,7 +195,7 @@ def _load_excluded_config(force: bool = False) -> dict:
     cfg = {"enabled": True, "keys": []}
     if sheet_api.is_configured():
         try:
-            remote = sheet_api.get_kv("cigar_aging_excluded")
+            remote = sheet_api.get_kv("cigar_aging_excluded", force=force)
             if isinstance(remote, dict):
                 cfg["enabled"] = bool(remote.get("enabled", True))
                 raw_keys = remote.get("keys", [])
@@ -230,7 +230,7 @@ def _load_items(force: bool = False) -> list[dict]:
     has_meta_cols = None
     if sheet_api.is_configured():
         try:
-            bundle = sheet_api.get_cigar_inv_bundle()
+            bundle = sheet_api.get_cigar_inv_bundle(force=force)
             raw_list = bundle.get("items", [])
             has_meta_cols = bundle.get("hasMetaCols")
             for idx, r in enumerate(raw_list):
@@ -1127,7 +1127,7 @@ def _load_aliases(force: bool = False) -> dict[str, str]:
     aliases = {}
     if sheet_api.is_configured():
         try:
-            remote = sheet_api.get_kv("cigar_aliases")
+            remote = sheet_api.get_kv("cigar_aliases", force=force)
             if isinstance(remote, dict):
                 aliases = {str(k).strip().lower(): str(v).strip() for k, v in remote.items() if k and v}
         except Exception:
@@ -1158,7 +1158,7 @@ def _load_customers(force: bool = False) -> dict:
     }
     if sheet_api.is_configured():
         try:
-            res = sheet_api.get_cigar_customers()
+            res = sheet_api.get_cigar_customers(force=force)
             if isinstance(res, dict):
                 if res.get("configured") is False:
                     bundle["needsSheetId"] = True
@@ -1477,7 +1477,11 @@ def _render_inventory_tab(items: list[dict], th: dict, exc_cfg: dict, today_d: d
         ])
         st.dataframe(df_line, use_container_width=True, hide_index=True)
 
-    with st.expander(f"📦 전체 재고 목록 열기 · 검색 및 수량·매입정보 수정 (총 {len(items)}종 / 실물 {total_phys_qty:,}개)", expanded=False):
+    if st.toggle(
+        f"📦 전체 재고 목록 열기 · 검색 및 수량·매입정보 수정 (총 {len(items)}종 / 실물 {total_phys_qty:,}개)",
+        value=False,
+        key="cigar_show_full_inv",
+    ):
         f1, f2, f3, f4 = st.columns([2, 1.5, 1.5, 2])
         mode = f1.selectbox(
             "재고 보기 모드",
@@ -2096,8 +2100,8 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
                     except Exception as e:
                         st.error(f"매출 일괄 반영 실패: {e}")
 
-    # 3. 최근 매출 내역 (실시간 '시가샵' 시트 '매출' 탭 연동)
-    with st.expander("🧾 최근 매출 내역 보기 (`시가샵` 시트 실시간)", expanded=False):
+    # 3. 최근 매출 내역 (실시간 '시가샵' 시트 '매출' 탭 연동 — 켤 때만 조회)
+    if st.toggle("🧾 최근 매출 내역 보기 (`시가샵` 시트 실시간)", value=False, key="cigar_show_recent_sales"):
         try:
             cf = st.session_state.get("asset_cigar_cf")
             if not cf or not cf.get("live"):
@@ -2235,8 +2239,127 @@ def _render_customers_tab(cust_bundle: dict):
                             st.write(f"• **₩{_safe_int(p.get('amount', 0)):,}** — {p.get('note')}")
 
 
+def _parse_cigar_items_from_bundle(bundle: dict) -> tuple[list[dict], object]:
+    items = []
+    raw_list = (bundle or {}).get("items", [])
+    has_meta_cols = (bundle or {}).get("hasMetaCols")
+    for idx, r in enumerate(raw_list):
+        b = str(r.get("brand", "")).strip()
+        n = str(r.get("name", "")).strip()
+        sz = str(r.get("size", "")).strip()
+        pr = max(0, _safe_int(r.get("price", 0)))
+        qty = max(0, _safe_int(r.get("stock", 0)))
+        inc = bool(r.get("isIncoming", False))
+        itype = _infer_type(n, sz)
+        _, norm_date = _parse_purchase_date(r.get("lastPurchaseDate", ""))
+        items.append({
+            "id": idx,
+            "brand": b,
+            "name": n,
+            "strength": _norm_strength(r.get("strength", "")),
+            "size": sz,
+            "price": pr,
+            "qty": qty,
+            "type": itype,
+            "tier": _price_tier(pr, itype),
+            "isIncoming": inc,
+            "lastPurchaseDate": norm_date,
+            "lastPurchaseQty": _safe_opt_int(r.get("lastPurchaseQty")),
+            "source": str(r.get("source", "") or "").strip(),
+            "metaFromDefault": bool(r.get("metaFromDefault", False)),
+        })
+    return items, has_meta_cols
+
+
+def _ensure_cigar_loaded(force: bool = False):
+    """시가샵 5종 데이터를 병렬 1회 왕복으로 동시 로드."""
+    need = {
+        "inv": force or ("cigar_items" not in st.session_state),
+        "th": force or ("cigar_thresholds" not in st.session_state),
+        "exc": force or ("cigar_aging_excluded" not in st.session_state),
+        "cust": force or ("cigar_customers" not in st.session_state),
+        "al": force or ("cigar_aliases" not in st.session_state),
+    }
+    if not any(need.values()) or not sheet_api.is_configured():
+        return
+
+    specs = {}
+    if need["inv"]:
+        specs["inv"] = ("cigar_inv_bundle", None)
+    if need["th"]:
+        specs["th"] = ("kv", "cigar_thresholds")
+    if need["exc"]:
+        specs["exc"] = ("kv", "cigar_aging_excluded")
+    if need["cust"]:
+        specs["cust"] = ("cigar_customers", None)
+    if need["al"]:
+        specs["al"] = ("kv", "cigar_aliases")
+
+    res_map = sheet_api.fetch_parallel(specs, force=force)
+
+    if need["inv"]:
+        r_inv = res_map.get("inv") or {}
+        if r_inv.get("ok"):
+            items, has_meta_cols = _parse_cigar_items_from_bundle(r_inv.get("data") or {})
+            st.session_state["cigar_items"] = items
+            st.session_state["cigar_has_meta_cols"] = has_meta_cols
+        else:
+            st.error(f"서산시가하우스 '전체재고' 시트 조회 실패: {r_inv.get('error', '')}")
+            st.session_state.setdefault("cigar_items", [])
+            st.session_state.setdefault("cigar_has_meta_cols", None)
+
+    if need["th"]:
+        th = dict(DEFAULT_THRESHOLDS)
+        r_th = res_map.get("th") or {}
+        if r_th.get("ok") and isinstance(r_th.get("data"), dict):
+            for k in th:
+                if k in r_th["data"] and r_th["data"][k] is not None:
+                    th[k] = max(0, _safe_int(r_th["data"][k], th[k]))
+        st.session_state["cigar_thresholds"] = th
+        if force:
+            _bump_th_ver()
+
+    if need["exc"]:
+        cfg = {"enabled": True, "keys": []}
+        r_exc = res_map.get("exc") or {}
+        if r_exc.get("ok") and isinstance(r_exc.get("data"), dict):
+            cfg["enabled"] = bool(r_exc["data"].get("enabled", True))
+            rk = r_exc["data"].get("keys", [])
+            if isinstance(rk, list):
+                cfg["keys"] = [str(x) for x in rk if str(x).strip()]
+        st.session_state["cigar_aging_excluded"] = cfg
+        if force:
+            _bump_exc_ver()
+
+    if need["cust"]:
+        bundle = {"live": False, "needsUpdate": False, "needsSheetId": False, "error": "", "customers": []}
+        r_c = res_map.get("cust") or {}
+        if r_c.get("ok") and isinstance(r_c.get("data"), dict):
+            d = r_c["data"]
+            if d.get("configured") is False:
+                bundle["needsSheetId"] = True
+                bundle["error"] = str(d.get("error", ""))
+            else:
+                bundle["live"] = True
+                bundle["customers"] = d.get("customers", []) or []
+        elif not r_c.get("ok"):
+            err_s = str(r_c.get("error", ""))
+            bundle["error"] = err_s
+            if "Unknown action" in err_s:
+                bundle["needsUpdate"] = True
+        st.session_state["cigar_customers"] = bundle
+
+    if need["al"]:
+        aliases = {}
+        r_al = res_map.get("al") or {}
+        if r_al.get("ok") and isinstance(r_al.get("data"), dict):
+            aliases = {str(k).strip().lower(): str(v).strip() for k, v in r_al["data"].items() if k and v}
+        st.session_state["cigar_aliases"] = aliases
+
+
 def render():
     today_d = _today_kst()
+    _ensure_cigar_loaded(force=False)
     items = _load_items()
     th = _load_thresholds()
     exc_cfg = _load_excluded_config()
@@ -2275,11 +2398,7 @@ def render():
                     st.rerun()
     with h3:
         if st.button("🔄 새로고침", key="cigar_refresh", use_container_width=True):
-            _load_items(force=True)
-            _load_thresholds(force=True)
-            _load_excluded_config(force=True)
-            _load_customers(force=True)
-            _load_aliases(force=True)
+            _ensure_cigar_loaded(force=True)
             st.session_state.pop("asset_cigar_cf", None)
             st.session_state.pop("asset_cigar_live_inv", None)
             st.rerun()
@@ -2295,17 +2414,26 @@ def render():
             f"({active_prefill.get('date', '')}) — 아래 **[💵 매출관리]** 탭에서 팔린 품목만 추가해 반영하세요!"
         )
 
-    tab_inv, tab_sales, tab_cust = st.tabs([
-        "📦 재고관리",
-        "💵 매출관리",
-        cust_tab_lbl,
-    ])
+    if isinstance(active_prefill, dict):
+        st.session_state["cigar_active_tab"] = "sales"
 
-    with tab_inv:
+    cg_tab_labels = {
+        "inv": "📦 재고관리",
+        "sales": "💵 매출관리",
+        "cust": cust_tab_lbl,
+    }
+    active_cg_tab = st.radio(
+        "시가샵 탭",
+        list(cg_tab_labels.keys()),
+        format_func=lambda k: cg_tab_labels[k],
+        horizontal=True,
+        label_visibility="collapsed",
+        key="cigar_active_tab",
+    )
+
+    if active_cg_tab == "inv":
         _render_inventory_tab(items, th, exc_cfg, today_d, has_meta_cols)
-
-    with tab_sales:
+    elif active_cg_tab == "sales":
         _render_sales_tab(items, cust_bundle, aliases, today_d)
-
-    with tab_cust:
+    elif active_cg_tab == "cust":
         _render_customers_tab(cust_bundle)
