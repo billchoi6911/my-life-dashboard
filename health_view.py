@@ -119,12 +119,37 @@ def _today_str() -> str:
     return _now_kst().strftime("%Y-%m-%d")
 
 
+def _normalize_time_str(raw: str, default: str = "") -> str:
+    """'0430', '430', '1030', '9', '4:30', '04.30', '4시30분' 등을 'HH:MM'으로 자동 변환."""
+    s = str(raw or "").strip()
+    if not s:
+        return default
+    m = re.fullmatch(r"(\d{1,2})\s*(?:[:.\-시\s]+)\s*(\d{1,2})?\s*분?", s)
+    if m:
+        hh = int(m.group(1))
+        mm = int(m.group(2)) if m.group(2) is not None else 0
+    else:
+        if not re.fullmatch(r"\d{1,4}", s):
+            return default
+        if len(s) <= 2:
+            hh, mm = int(s), 0
+        elif len(s) == 3:
+            hh, mm = int(s[0]), int(s[1:])
+        else:
+            hh, mm = int(s[:2]), int(s[2:])
+    if hh == 24 and mm == 0:
+        hh, mm = 0, 0
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return default
+    return f"{hh:02d}:{mm:02d}"
+
+
 def _time_to_min(hhmm: str) -> int:
-    try:
-        h, m = [int(x) for x in str(hhmm).strip().split(":")[:2]]
-        return (h % 24) * 60 + (m % 60)
-    except Exception:
+    norm = _normalize_time_str(hhmm, default="")
+    if not norm:
         return 0
+    h, m = map(int, norm.split(":"))
+    return h * 60 + m
 
 
 def _calc_sleep_min(start_str: str, end_str: str) -> int:
@@ -355,8 +380,8 @@ def _fasting_stats(state: dict, d_str: str) -> dict:
     if not caloric:
         return {"fastingMin": None, "eatingWindowMin": None, "firstMeal": None, "lastMeal": None, "nextFastEnd": None}
 
-    first_m = caloric[0].get("time", "12:00")
-    last_m = caloric[-1].get("time", "19:00")
+    first_m = _normalize_time_str(caloric[0].get("time", "12:00"), default=str(caloric[0].get("time", "12:00")))
+    last_m = _normalize_time_str(caloric[-1].get("time", "19:00"), default=str(caloric[-1].get("time", "19:00")))
     window_min = (_time_to_min(last_m) - _time_to_min(first_m)) if len(caloric) >= 2 else 0
     next_min = (_time_to_min(last_m) + 960) % 1440
     next_end = f"{next_min // 60:02d}:{next_min % 60:02d}"
@@ -735,9 +760,11 @@ def render():
             with st.container(border=True):
                 st.markdown("**😴 수면 기록**")
                 for idx, s in enumerate(log["sleeps"]):
-                    dur = _calc_sleep_min(s.get("start", "00:00"), s.get("end", "00:00"))
+                    s_disp_start = _normalize_time_str(s.get("start", "00:00"), default=str(s.get("start", "")))
+                    s_disp_end = _normalize_time_str(s.get("end", "00:00"), default=str(s.get("end", "")))
+                    dur = _calc_sleep_min(s_disp_start, s_disp_end)
                     sc1, sc2 = st.columns([5, 1])
-                    sc1.write(f"• **[{s.get('type', '본수면')}]** {s.get('start')} ~ {s.get('end')} (`{_fmt_hm(dur)}`)")
+                    sc1.write(f"• **[{s.get('type', '본수면')}]** {s_disp_start} ~ {s_disp_end} (`{_fmt_hm(dur)}`)")
                     if sc2.button("삭제", key=f"del_slp_{sel_str}_{idx}", use_container_width=True):
                         wlog = _ensure_day_log(state, sel_str)
                         wlog["sleeps"].pop(idx)
@@ -747,13 +774,18 @@ def render():
                 with st.form(f"add_sleep_{sel_str}", clear_on_submit=True):
                     c1, c2, c3 = st.columns(3)
                     s_type = c1.selectbox("구분", ["본수면", "낮잠"])
-                    s_start = c2.text_input("취침 (HH:MM)", value="01:30")
-                    s_end = c3.text_input("기상 (HH:MM)", value="08:30")
+                    s_start = c2.text_input("취침 (예: 0130)", value="01:30")
+                    s_end = c3.text_input("기상 (예: 0830)", value="08:30")
                     if st.form_submit_button("수면 추가", use_container_width=True):
-                        wlog = _ensure_day_log(state, sel_str)
-                        wlog["sleeps"].append({"type": s_type, "start": s_start.strip(), "end": s_end.strip()})
-                        _save_state(state, "수면 기록을 저장했습니다.")
-                        st.rerun()
+                        norm_start = _normalize_time_str(s_start)
+                        norm_end = _normalize_time_str(s_end)
+                        if not norm_start or not norm_end:
+                            st.error("시간 형식을 확인해 주세요. (예: 0430, 430, 04:30)")
+                        else:
+                            wlog = _ensure_day_log(state, sel_str)
+                            wlog["sleeps"].append({"type": s_type, "start": norm_start, "end": norm_end})
+                            _save_state(state, "수면 기록을 저장했습니다.")
+                            st.rerun()
 
             # 2) 시가 vs 시가릴로 2종 구분 카운터
             with st.container(border=True):
@@ -979,7 +1011,8 @@ def render():
                 for orig_idx, m in sorted_meals:
                     g_code, g_reason = _classify_meal(m)
                     mc1, mc2, mc3 = st.columns([4.4, 0.9, 0.9])
-                    mc1.write(f"• **{m.get('time')}** {badge_icon.get(g_code, '🟡')} {m.get('menu')}  `{g_reason}`")
+                    m_disp_time = _normalize_time_str(m.get("time", ""), default=str(m.get("time", "")))
+                    mc1.write(f"• **{m_disp_time}** {badge_icon.get(g_code, '🟡')} {m.get('menu')}  `{g_reason}`")
                     if not m.get("isFastingKeep"):
                         if mc2.button("🔄", key=f"tog_meal_{sel_str}_{orig_idx}", help="클린(🟢)→일반(🟡)→주의(🔴) 등급 수동 전환", use_container_width=True):
                             wlog = _ensure_day_log(state, sel_str)
@@ -994,7 +1027,7 @@ def render():
 
                 with st.form(f"add_meal_{sel_str}", clear_on_submit=True):
                     c1, c2 = st.columns([1.3, 3.7])
-                    m_time = c1.text_input("시각", value=_now_kst().strftime("%H:%M"))
+                    m_time = c1.text_input("시각 (예: 1230)", value=_now_kst().strftime("%H:%M"))
                     m_menu = c2.text_input("메뉴 입력", placeholder="예: 포미토마토주스 / 호주산 알목심 / 라면")
                     c3, c4 = st.columns([2.6, 2.4])
                     m_qual = c3.selectbox(
@@ -1004,10 +1037,13 @@ def render():
                     )
                     m_fast = c4.checkbox("단식 유지 (블랙커피·물 등 0kcal)", value=False)
                     if st.form_submit_button("식사 추가", type="primary", use_container_width=True):
-                        if m_menu.strip():
+                        norm_mt = _normalize_time_str(m_time)
+                        if not norm_mt:
+                            st.error("시각 형식을 확인해 주세요. (예: 1230, 930, 12:30)")
+                        elif m_menu.strip():
                             wlog = _ensure_day_log(state, sel_str)
                             wlog["meals"].append({
-                                "time": m_time.strip(),
+                                "time": norm_mt,
                                 "menu": m_menu.strip(),
                                 "isFastingKeep": bool(m_fast),
                                 "quality": m_qual,

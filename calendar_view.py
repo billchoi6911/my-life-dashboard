@@ -1,6 +1,7 @@
 import calendar
 import html
 import json
+import re
 import time
 from datetime import datetime, date, timedelta, timezone
 import pandas as pd
@@ -455,11 +456,36 @@ def _calc_personal_dday(ev: dict, today_d: date) -> tuple[str, int, bool]:
     return _fmt_dday(diff), diff, bool(ev.get("done"))
 
 
+def _normalize_time_str(raw: str, default: str = "", allow_24: bool = False) -> str:
+    """'0430', '430', '1030', '9', '4:30', '04.30', '4시30분' 등을 'HH:MM'으로 자동 변환."""
+    s = str(raw or "").strip()
+    if not s:
+        return default
+    m = re.fullmatch(r"(\d{1,2})\s*(?:[:.\-시\s]+)\s*(\d{1,2})?\s*분?", s)
+    if m:
+        hh = int(m.group(1))
+        mm = int(m.group(2)) if m.group(2) is not None else 0
+    else:
+        if not re.fullmatch(r"\d{1,4}", s):
+            return default
+        if len(s) <= 2:
+            hh, mm = int(s), 0
+        elif len(s) == 3:
+            hh, mm = int(s[0]), int(s[1:])
+        else:
+            hh, mm = int(s[:2]), int(s[2:])
+    if hh == 24 and mm == 0:
+        return "24:00" if allow_24 else "00:00"
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return default
+    return f"{hh:02d}:{mm:02d}"
+
+
 def _calc_gemini_status(gemini_cfg: dict):
     now = _now_kst()
     try:
         ad = gemini_cfg.get("anchorDate", _today_str())
-        at = gemini_cfg.get("anchorTime", "09:00")
+        at = _normalize_time_str(gemini_cfg.get("anchorTime", "09:00"), default="09:00", allow_24=False)
         anchor = datetime.strptime(f"{ad} {at}", "%Y-%m-%d %H:%M").replace(tzinfo=KST)
     except Exception:
         anchor = now.replace(minute=0, second=0, microsecond=0)
@@ -842,18 +868,11 @@ def _cb_on_quick_day_change(sb_key: str):
 
 # ==================== 학원 시간 자동 감지 & 매일 시간표 헬퍼 ====================
 def _hhmm_to_min(hhmm: str) -> int | None:
-    s = str(hhmm or "").strip()
-    if ":" not in s:
+    norm = _normalize_time_str(hhmm, default="", allow_24=True)
+    if not norm:
         return None
-    parts = s.split(":", 1)
-    try:
-        h = int(parts[0].strip())
-        m = int(parts[1].strip())
-        if 0 <= h <= 24 and 0 <= m <= 59:
-            return h * 60 + m
-    except Exception:
-        return None
-    return None
+    h, m = map(int, norm.split(":"))
+    return h * 60 + m
 
 
 def _min_to_hhmm(total_min: int) -> str:
@@ -1045,14 +1064,14 @@ def _render_daily_timetable_card(
         with th2.popover("➕ 블록 추가", use_container_width=True):
             with st.form(f"quick_add_dt_{sel_str}_{wver}", clear_on_submit=True):
                 qa1, qa2 = st.columns(2)
-                n_start = qa1.text_input("시작 (HH:MM)", value="10:00")
-                n_end = qa2.text_input("종료 (HH:MM)", value="11:30")
+                n_start = qa1.text_input("시작 (예: 1000)", value="10:00")
+                n_end = qa2.text_input("종료 (예: 1130)", value="11:30")
                 n_title = st.text_input("할 일 / 일정명", placeholder="예: 블로그 글 작성, 운동 루틴")
                 n_cat = st.selectbox("분류", ROUTINE_CATS, index=0)
                 n_memo = st.text_input("메모 (선택)")
                 if st.form_submit_button("💾 시간표에 추가", type="primary", use_container_width=True):
                     if _hhmm_to_min(n_start) is None or _hhmm_to_min(n_end) is None:
-                        st.error("시간을 HH:MM 형식(예: 09:30)으로 입력해 주세요.")
+                        st.error("시간 형식을 확인해 주세요. (예: 0930, 930, 09:30)")
                     elif not n_title.strip():
                         st.error("일정명을 입력해 주세요.")
                     else:
@@ -1300,7 +1319,7 @@ def _render_academy_mode_card(
                                 key=f"mk_date_{k_pfx}_{pending_key}",
                             )
                             mk_time = st.text_input(
-                                "보강 시간 (HH:MM)",
+                                "보강 시간 (예: 1600)",
                                 value=pending_meta["origTime"],
                                 key=f"mk_time_{k_pfx}_{pending_key}",
                             )
@@ -1309,22 +1328,26 @@ def _render_academy_mode_card(
                             save_mk = fc1.form_submit_button("✅ 보강 반영", type="primary", use_container_width=True)
                             cancel_mk = fc2.form_submit_button("취소", use_container_width=True)
                             if save_mk:
-                                absences[pending_key] = {
-                                    "origDate": pending_meta["origDate"],
-                                    "origTime": pending_meta["origTime"],
-                                    "student": pending_meta["student"],
-                                    "makeupDate": mk_date.isoformat(),
-                                    "makeupTime": mk_time.strip() or pending_meta["origTime"],
-                                    "note": mk_note.strip(),
-                                }
-                                checks.pop(f"{pending_meta['origTime']}|{pending_meta['student']}", None)
-                                st.session_state.pop("pending_ab_key", None)
-                                st.session_state.pop("pending_ab_meta", None)
-                                _save_state(
-                                    state,
-                                    f"{pending_meta['student']} 결석예정 및 {mk_date.isoformat()} 보강이 반영되었습니다.",
-                                )
-                                st.rerun()
+                                norm_mk_t = _normalize_time_str(mk_time, allow_24=False) if mk_time.strip() else pending_meta["origTime"]
+                                if not norm_mk_t:
+                                    st.error("보강 시간 형식을 확인해 주세요. (예: 1600, 16:00)")
+                                else:
+                                    absences[pending_key] = {
+                                        "origDate": pending_meta["origDate"],
+                                        "origTime": pending_meta["origTime"],
+                                        "student": pending_meta["student"],
+                                        "makeupDate": mk_date.isoformat(),
+                                        "makeupTime": norm_mk_t,
+                                        "note": mk_note.strip(),
+                                    }
+                                    checks.pop(f"{pending_meta['origTime']}|{pending_meta['student']}", None)
+                                    st.session_state.pop("pending_ab_key", None)
+                                    st.session_state.pop("pending_ab_meta", None)
+                                    _save_state(
+                                        state,
+                                        f"{pending_meta['student']} 결석예정 및 {mk_date.isoformat()} 보강이 반영되었습니다.",
+                                    )
+                                    st.rerun()
                             if cancel_mk:
                                 st.session_state.pop("pending_ab_key", None)
                                 st.session_state.pop("pending_ab_meta", None)
@@ -1545,12 +1568,16 @@ def render():
                     except Exception:
                         saved_gd = today_d
                     new_gd = st.date_input("기준 날짜", value=saved_gd, key=f"gem_d_in_{wver}")
-                    new_gt = st.text_input("기준 시각 (HH:MM)", value=state["gemini"].get("anchorTime", "09:00"), key=f"gem_t_in_{wver}")
+                    new_gt = st.text_input("기준 시각 (예: 0900)", value=state["gemini"].get("anchorTime", "09:00"), key=f"gem_t_in_{wver}")
                     if st.button("적용", key="gem_apply"):
-                        state["gemini"] = {"anchorDate": new_gd.isoformat(), "anchorTime": new_gt.strip()}
-                        _bump_widget_ver()
-                        _save_state(state, "제미나이 기준 시각을 변경했습니다.")
-                        st.rerun()
+                        norm_gt = _normalize_time_str(new_gt, allow_24=False)
+                        if not norm_gt:
+                            st.error("기준 시각 형식을 확인해 주세요. (예: 0900, 930, 09:00)")
+                        else:
+                            state["gemini"] = {"anchorDate": new_gd.isoformat(), "anchorTime": norm_gt}
+                            _bump_widget_ver()
+                            _save_state(state, "제미나이 기준 시각을 변경했습니다.")
+                            st.rerun()
 
         # 우측: 이날의 주요 일정 (보강 예정 + 이날 원비 납부일 + 상품권 포함)
         with col_r:
@@ -1966,7 +1993,7 @@ def render():
                 v_partner = c1.text_input("상대방 (닉네임·이름)")
                 v_channel = c2.text_input("채널", value="서산 엄마들의 모임")
                 v_date = c3.date_input("교환 예정일", value=def_v_date)
-                v_time = c4.text_input("시간 (선택)", placeholder="15:00")
+                v_time = c4.text_input("시간 (선택)", placeholder="1500 또는 15:00")
 
                 a1, a2, a3, a4 = st.columns(4)
                 v_ssg_min = a1.number_input("신세계 (만원)", 0, 500, 0, 5)
@@ -1983,7 +2010,7 @@ def render():
                             "id": f"v-{int(time.time()*1000)}",
                             "month": v_date.strftime("%Y-%m"),
                             "date": v_date.isoformat(),
-                            "time": v_time.strip(),
+                            "time": _normalize_time_str(v_time, default=v_time.strip(), allow_24=False),
                             "partner": v_partner.strip(),
                             "channel": v_channel.strip(),
                             "ssgAmt": s_min_i,
@@ -2057,7 +2084,7 @@ def render():
                                 v["channel"] = ec.strip()
                                 v["date"] = ed.isoformat()
                                 v["month"] = ed.strftime("%Y-%m")
-                                v["time"] = et.strip()
+                                v["time"] = _normalize_time_str(et, default=et.strip(), allow_24=False)
                                 v["ssgAmt"] = int(es_min)
                                 v["ssgMax"] = max(int(es_min), int(es_max)) if int(es_max) > 0 else int(es_min)
                                 v["lotteAmt"] = int(el_amt)
@@ -2221,8 +2248,8 @@ def render():
             use_container_width=True,
             hide_index=True,
             column_config={
-                "시작": st.column_config.TextColumn("시작 (HH:MM)", help="예: 09:00"),
-                "종료": st.column_config.TextColumn("종료 (HH:MM)", help="예: 11:30"),
+                "시작": st.column_config.TextColumn("시작", help="예: 0900 또는 09:00"),
+                "종료": st.column_config.TextColumn("종료", help="예: 1130 또는 11:30"),
                 "분류": st.column_config.SelectboxColumn("분류", options=ROUTINE_CATS),
                 "일정명": st.column_config.TextColumn("일정명"),
                 "메모": st.column_config.TextColumn("메모 (선택)"),
@@ -2267,7 +2294,7 @@ def render():
 
         st.divider()
         st.markdown("#### 🏫 요일별 학원 수업 시간 & 자동 전환 기준 수정")
-        st.caption("예: `16:00-21:30` (여러 타임은 쉼표로 구분: `16:00-18:30, 20:00-22:30`)")
+        st.caption("예: `1600-2130` 또는 `16:00-21:30` (여러 타임은 쉼표로 구분: `1600-1830, 2000-2230`)")
         with st.form(f"acad_sched_form_{wver}"):
             inputs = {}
             for js_k in ["1", "2", "3", "4", "5", "6", "0"]:
@@ -2290,8 +2317,10 @@ def render():
                         part = part.strip()
                         if "-" in part:
                             s, e = [x.strip() for x in part.split("-", 1)]
-                            if s and e:
-                                arr.append({"start": s, "end": e})
+                            ns = _normalize_time_str(s, default=s, allow_24=True)
+                            ne = _normalize_time_str(e, default=e, allow_24=True)
+                            if ns and ne:
+                                arr.append({"start": ns, "end": ne})
                     new_acad[js_k] = arr
                 state["academy"] = new_acad
                 state["academyPrepMin"] = int(prep_in)
@@ -2313,17 +2342,20 @@ def render():
 
         with st.form("add_stu_slot", clear_on_submit=True):
             c1, c2 = st.columns([1.5, 4])
-            s_time = c1.text_input("시간 (HH:MM)", value="16:00")
+            s_time = c1.text_input("시간 (예: 1600)", value="16:00")
             s_names = c2.text_input("학생 이름 (쉼표로 구분)")
             if st.form_submit_button("학생 시간대 추가"):
+                norm_st = _normalize_time_str(s_time, allow_24=False)
                 names = [x.strip() for x in s_names.split(",") if x.strip()]
-                if s_time.strip() and names:
+                if not norm_st:
+                    st.error("시간 형식을 확인해 주세요. (예: 1600, 16:00)")
+                elif names:
                     lst = list(state.get("students", {}).get(sel_dow, []))
-                    found = next((x for x in lst if x["time"] == s_time.strip()), None)
+                    found = next((x for x in lst if x["time"] == norm_st), None)
                     if found:
                         found["names"] = list(dict.fromkeys(found["names"] + names))
                     else:
-                        lst.append({"time": s_time.strip(), "names": names})
+                        lst.append({"time": norm_st, "names": names})
                     state["students"][sel_dow] = lst
                     _save_state(state, "학생 시간표를 저장했습니다.")
                     st.rerun()
