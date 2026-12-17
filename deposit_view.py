@@ -23,7 +23,10 @@ STATUS_META = {
     "applied_academy": ("🏫", "학원비 Y 반영"),
     "applied_book": ("📚", "교재 매출·재고 반영"),
     "applied_cigar": ("🚬", "시가샵 매출 반영"),
-    "card_logged": ("💳", "카드 정산 자동 기록"),
+    "card_logged": ("💳", "카드 정산 확인 대기"),
+    "card_applied": ("💳", "카드 원비 Y 반영"),
+    "card_extra_checked": ("👩", "외부·엄마 카드 정산 확인"),
+    "card_checked": ("✔️", "카드 정산 확인 완료"),
     "ignored": ("🗑️", "무시됨"),
 }
 
@@ -93,6 +96,8 @@ def _default_config() -> dict:
         ],
         "payerMap": {},
         "tuitionOverrides": {},
+        "cardStudents": [],
+        "cardExtras": [],
         "cigarRegulars": [],
         "ignoreSenders": [
             "예금결산이자",
@@ -177,6 +182,22 @@ def _normalize_config(raw) -> dict:
                     if amt > 0:
                         ov[ks] = {"actualAmount": amt, "memo": ""}
             cfg["tuitionOverrides"] = ov
+        if isinstance(raw.get("cardStudents"), list):
+            cfg["cardStudents"] = list(dict.fromkeys(str(x).strip() for x in raw["cardStudents"] if str(x).strip()))
+        if isinstance(raw.get("cardExtras"), list):
+            clean_ex = []
+            for ex in raw["cardExtras"]:
+                if not isinstance(ex, dict):
+                    continue
+                en = str(ex.get("name", "") or "").strip()
+                ea = _safe_int(ex.get("amount", 0))
+                if en and ea > 0:
+                    clean_ex.append({
+                        "name": en,
+                        "amount": ea,
+                        "note": str(ex.get("note", "") or "").strip(),
+                    })
+            cfg["cardExtras"] = clean_ex
         if isinstance(raw.get("cigarRegulars"), list):
             cfg["cigarRegulars"] = list(dict.fromkeys(str(x).strip() for x in raw["cigarRegulars"] if str(x).strip()))
         if isinstance(raw.get("ignoreSenders"), list):
@@ -521,6 +542,166 @@ def _find_matching_customer(sender: str, sender_core: str, customers: list[dict]
     return hits[0] if len(hits) == 1 else None
 
 
+def _estimate_card_original(settled_amt: int) -> dict:
+    """카드 정산 입금액에서 원 결제금액과 수수료율(신용 0.4% · 체크 0.15% · 혼합)을 역산."""
+    amt = _safe_int(settled_amt, 0)
+    if amt <= 0:
+        return {"orig": 0, "feeRate": 0.0, "cardType": "미상", "exact": False}
+    # 1) 10,000원 단위 신용(0.40%) / 체크(0.15%)
+    for rate, label in ((0.004, "신용 0.4%"), (0.0015, "체크 0.15%")):
+        cand = round((amt / (1.0 - rate)) / 10000) * 10000
+        if cand > 0 and abs(round(cand * (1.0 - rate)) - amt) <= 20:
+            return {"orig": int(cand), "feeRate": rate, "cardType": label, "exact": True}
+    # 2) 신용+체크 혼합 정산 (10,000원 단위, 유효 수수료 0.14%~0.42%)
+    cand_lo = int((amt / 0.9986) // 10000) * 10000
+    cand_hi = int(((amt / 0.9958) // 10000) + 1) * 10000
+    mixed = [
+        (c, (c - amt) / c)
+        for c in range(max(10000, cand_lo), cand_hi + 10000, 10000)
+        if 0.0014 <= (c - amt) / c <= 0.0042
+    ]
+    if len(mixed) == 1:
+        c, eff = mixed[0]
+        return {"orig": int(c), "feeRate": round(eff, 5), "cardType": f"신용+체크 혼합({eff * 100:.2f}%)", "exact": True}
+    # 3) 500원 단위 신용(0.40%) / 체크(0.15%) (교재 합산 결제 등)
+    for rate, label in ((0.004, "신용 0.4%"), (0.0015, "체크 0.15%")):
+        cand = round((amt / (1.0 - rate)) / 500) * 500
+        if cand > 0 and abs(round(cand * (1.0 - rate)) - amt) <= 10:
+            return {"orig": int(cand), "feeRate": rate, "cardType": label, "exact": True}
+    # 4) 기본 추정 (신용 0.4% · 1,000원 단위)
+    fb = round((amt / 0.996) / 1000) * 1000
+    return {"orig": int(fb), "feeRate": 0.004, "cardType": "추정(0.4%)", "exact": False}
+
+
+def _due_day_distance(due_day, dep_date_str: str) -> int:
+    """납부일과 카드 결제 추정일(정산일 - 2일) 간 월내 거리(일)."""
+    d = _safe_int(due_day, 0)
+    if not (1 <= d <= 31):
+        return 99
+    try:
+        swipe_dt = date.fromisoformat(dep_date_str) - timedelta(days=2)
+        diff = abs(swipe_dt.day - d)
+        return min(diff, 30 - diff)
+    except Exception:
+        return 50
+
+
+def _suggest_card_matches(
+    dep: dict,
+    tuition_items: list[dict],
+    cfg: dict,
+    target_month: int,
+    dep_date_str: str,
+) -> dict:
+    """카드 정산 1건에 대해 원금 역산 + 카드결제 학생 미납 후보 + 외부(엄마 학생) 매칭 계산."""
+    settled = _safe_int(dep.get("amount", 0))
+    est = _estimate_card_original(settled)
+    orig = est["orig"]
+
+    card_stu_set = {_norm_str(x) for x in (cfg.get("cardStudents") or []) if str(x).strip()}
+    card_extras = cfg.get("cardExtras") or []
+    book_max = _safe_int(cfg.get("bookMaxAmount", 60000), 60000)
+
+    def _base_name(it: dict) -> str:
+        return _norm_str(re.sub(r"\([^)]*\)", "", str(it.get("name") or it.get("rawName") or "")))
+
+    def _is_card_stu(it: dict) -> bool:
+        return (not card_stu_set) or (_base_name(it) in card_stu_set)
+
+    def _is_unpaid(it: dict) -> bool:
+        st_v = str((it.get("statuses") or {}).get(str(target_month), "")).strip().upper()
+        return st_v == ""
+
+    # 1) 외부/엄마 학생 고정 카드 결제 매칭 (정확 일치 or +교재비 합산)
+    extra_exact = []
+    extra_combo = []
+    for ex in card_extras:
+        ex_amt = _safe_int(ex.get("amount", 0))
+        if ex_amt <= 0:
+            continue
+        if orig == ex_amt:
+            extra_exact.append(ex)
+        elif 0 < (orig - ex_amt) <= book_max:
+            extra_combo.append({"extra": ex, "bookDiff": orig - ex_amt})
+
+    # 2) 카드 결제 학생 단일 행 / 복수 과목 합산 (예: 본과목 + 과학) 매칭
+    unpaid_single_card = []
+    unpaid_single_other = []
+    paid_single_card = []
+
+    by_base: dict[str, list[dict]] = {}
+    for it in tuition_items:
+        by_base.setdefault(_base_name(it), []).append(it)
+        it_amt = _safe_int(it.get("amount", 0))
+        if it_amt <= 0 or it_amt != orig:
+            continue
+        if _is_unpaid(it):
+            if _is_card_stu(it):
+                unpaid_single_card.append(it)
+            else:
+                unpaid_single_other.append(it)
+        elif _is_card_stu(it):
+            paid_single_card.append(it)
+
+    unpaid_single_card.sort(key=lambda x: _due_day_distance(x.get("dueDay"), dep_date_str))
+    unpaid_single_other.sort(key=lambda x: _due_day_distance(x.get("dueDay"), dep_date_str))
+
+    # 복수 과목 합산 (같은 학생의 2개 이상 미납 행 합 == orig)
+    unpaid_multi_self = []
+    paid_multi_self = []
+    for bname, rows in by_base.items():
+        if len(rows) < 2:
+            continue
+        if card_stu_set and bname not in card_stu_set:
+            continue
+        tot_r = sum(_safe_int(r.get("amount", 0)) for r in rows)
+        if tot_r == orig and tot_r > 0:
+            if all(_is_unpaid(r) for r in rows):
+                unpaid_multi_self.append(rows)
+            elif any(not _is_unpaid(r) for r in rows):
+                paid_multi_self.append(rows)
+
+    # 3) 2명 합산 정산 추정 (같은 날 카드사 합산 입금: 예 100만원 = 50만+50만, 90만원 = 45만+45만)
+    unpaid_card_rows = [it for it in tuition_items if _is_card_stu(it) and _is_unpaid(it) and _safe_int(it.get("amount", 0)) > 0]
+    pair_combos = []
+    if not unpaid_single_card and not unpaid_multi_self and not extra_exact:
+        for i in range(len(unpaid_card_rows)):
+            for j in range(i + 1, len(unpaid_card_rows)):
+                r1, r2 = unpaid_card_rows[i], unpaid_card_rows[j]
+                if _safe_int(r1.get("amount", 0)) + _safe_int(r2.get("amount", 0)) == orig:
+                    pair_combos.append((r1, r2))
+        # 학생 1명 + 외부(엄마 학생) 합산도 탐지 (예: 50만 + 23만 = 73만)
+        for ex in card_extras:
+            ex_amt = _safe_int(ex.get("amount", 0))
+            rem = orig - ex_amt
+            if rem > 0:
+                for r1 in unpaid_card_rows:
+                    if _safe_int(r1.get("amount", 0)) == rem:
+                        pair_combos.append((r1, {"name": f"{ex['name']}(외부)", "amount": ex_amt, "rowNum": 0}))
+
+    # 기본 프리셀렉트 행 번호 리스트 (확실한 단일 추천일 때만 자동 선택)
+    default_row_nums = []
+    if len(unpaid_single_card) == 1 and not unpaid_multi_self and not extra_exact:
+        default_row_nums = [int(unpaid_single_card[0]["rowNum"])]
+    elif len(unpaid_multi_self) == 1 and not unpaid_single_card and not extra_exact:
+        default_row_nums = [int(r["rowNum"]) for r in unpaid_multi_self[0]]
+    elif len(pair_combos) == 1 and all(_safe_int(x.get("rowNum", 0)) > 0 for x in pair_combos[0]):
+        default_row_nums = [int(x["rowNum"]) for x in pair_combos[0]]
+
+    return {
+        "est": est,
+        "extra_exact": extra_exact,
+        "extra_combo": extra_combo,
+        "unpaid_single_card": unpaid_single_card,
+        "unpaid_single_other": unpaid_single_other,
+        "unpaid_multi_self": unpaid_multi_self,
+        "paid_single_card": paid_single_card,
+        "paid_multi_self": paid_multi_self,
+        "pair_combos": pair_combos[:5],
+        "default_row_nums": default_row_nums,
+    }
+
+
 def _cb_apply_sim_preset(bank: str, text: str):
     st.session_state["dep_sim_bank_sel"] = bank
     st.session_state["dep_sim_text_in"] = text
@@ -572,27 +753,32 @@ def render():
 
     cur_ym = today_d.strftime("%Y-%m")
     pending_list = [x for x in queue if x.get("status", "pending") == "pending"]
+    card_pending_list = [x for x in queue if x.get("status") == "card_logged"]
+    processed_list = [x for x in queue if x.get("status", "pending") not in ("pending", "card_logged")]
     waiting_book_reqs = [x for x in book_requests if x.get("status", "waiting") == "waiting"]
     auto_this_month = [x for x in queue if x.get("status") == "auto_applied" and str(x.get("date", "")).startswith(cur_ym)]
     sett_this_month = [
         x for x in queue
-        if x.get("status") == "card_logged" and str(x.get("date", "")).startswith(cur_ym)
+        if x.get("status") in ("card_logged", "card_applied", "card_extra_checked", "card_checked")
+        and str(x.get("date", "")).startswith(cur_ym)
     ]
 
     pending_sum = sum(_safe_int(x.get("amount", 0)) for x in pending_list)
+    card_pending_sum = sum(_safe_int(x.get("amount", 0)) for x in card_pending_list)
     sett_sum_m = sum(_safe_int(x.get("amount", 0)) for x in sett_this_month)
 
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("⏳ 입금 확인 대기", f"{len(pending_list)}건", f"₩{pending_sum:,}" if pending_sum else "대기 없음")
-    k2.metric("📚 교재 문자 입금대기", f"{len(waiting_book_reqs)}건", f"재고 {len(books_inv)}권")
-    k3.metric("🤖 이번 달 자동 Y 반영", f"{len(auto_this_month)}건", "자동 반영 ON" if cfg.get("autoApplyTuition") else "자동 반영 OFF")
-    k4.metric("💳 이번 달 카드 정산", f"{len(sett_this_month)}건", f"₩{sett_sum_m:,}" if sett_sum_m else "내역 없음")
+    k1.metric("⏳ 이체 확인 대기", f"{len(pending_list)}건", f"₩{pending_sum:,}" if pending_sum else "대기 없음")
+    k2.metric("💳 미확인 카드 정산", f"{len(card_pending_list)}건", f"₩{card_pending_sum:,}" if card_pending_sum else f"이달 ₩{sett_sum_m:,}")
+    k3.metric("📚 교재 문자 입금대기", f"{len(waiting_book_reqs)}건", f"재고 {len(books_inv)}권")
+    k4.metric("🤖 이번 달 자동 Y 반영", f"{len(auto_this_month)}건", "자동 반영 ON" if cfg.get("autoApplyTuition") else "자동 반영 OFF")
 
-    tab_pending, tab_book_sms, tab_log, tab_cfg, tab_guide = st.tabs([
+    tab_pending, tab_cards, tab_book_sms, tab_log, tab_cfg, tab_guide = st.tabs([
         f"⏳ 확인 대기 ({len(pending_list)}건)",
+        f"💳 카드 정산 ({len(card_pending_list)}건)",
         f"📚 교재 문자 예약 ({len(waiting_book_reqs)}건)",
-        f"✅ 처리 로그 ({len(queue) - len(pending_list)}건)",
-        "⚙️ 계좌 · 입금자 매핑 · 규칙",
+        f"✅ 처리 로그 ({len(processed_list)}건)",
+        "⚙️ 계좌 · 매핑 · 카드학생",
         "🧪 테스트 & 📱 MacroDroid 설정",
     ])
 
@@ -613,7 +799,7 @@ def render():
             st.success("🎉 현재 확인 대기 중인 입금 알림이 없습니다.")
             st.caption(
                 "신한·우리은행 입금 알림이 도착하면 이곳에 자동 분류되어 올라옵니다. "
-                "(카드 매출 정산 입금은 대기함을 어지럽히지 않고 **[✅ 처리 로그 → 💳 카드 정산]**에만 자동 기록됩니다.)"
+                "(카드 매출 정산 입금은 **[💳 카드 정산]** 탭에서 원금 역산과 미납 학생 후보를 보고 1클릭으로 처리할 수 있습니다.)"
             )
         else:
             pf1, pf2 = st.columns([3.8, 2.2])
@@ -961,6 +1147,228 @@ def render():
                                 st.rerun()
 
     # ==========================================================================
+    # TAB 2: 💳 카드 정산 (수수료 역산 원금 + 카드 결제 학생 1클릭 Y / 외부 정산 확인)
+    # ==========================================================================
+    with tab_cards:
+        if not card_pending_list:
+            st.success("🎉 현재 확인 대기 중인 카드 정산 입금이 없습니다.")
+            st.caption(
+                f"이번 달({cur_ym}) 누적 카드 정산: **{len(sett_this_month)}건 · `₩{sett_sum_m:,}`** "
+                "(처리 완료된 내역은 **[✅ 처리 로그 → 💳 카드 정산]**에서 확인 및 취소할 수 있습니다.)"
+            )
+        else:
+            st.caption(
+                "카드사 정산 입금액에서 **신용(0.4%) · 체크(0.15%) · 혼합 수수료**를 자동 역산해 원 결제금액과 "
+                "**등록된 카드 결제 학생 미납 후보**를 추천합니다. 같은 날 여러 명이 합산 정산된 경우 학생을 여러 명 선택해 일괄 `Y` 반영할 수 있습니다."
+            )
+
+            # 카드 학생을 위쪽에 우선 정렬한 멀티셀렉트 옵션 맵
+            card_stu_set_ui = {_norm_str(x) for x in (cfg.get("cardStudents") or []) if str(x).strip()}
+            ordered_tuition = sorted(
+                tuition_items,
+                key=lambda it: (
+                    0 if _norm_str(re.sub(r"\([^)]*\)", "", str(it.get("name") or ""))) in card_stu_set_ui else 1,
+                    _safe_int(it.get("rowNum", 999)),
+                ),
+            )
+            row_to_item = {int(it["rowNum"]): it for it in ordered_tuition}
+            row_options = [int(it["rowNum"]) for it in ordered_tuition]
+
+            def _fmt_card_stu_opt(rnum: int, m_num: int) -> str:
+                it = row_to_item.get(rnum)
+                if not it:
+                    return str(rnum)
+                b_n = _norm_str(re.sub(r"\([^)]*\)", "", str(it.get("name") or "")))
+                c_tag = "💳" if b_n in card_stu_set_ui else "·"
+                st_v = str((it.get("statuses") or {}).get(str(m_num), "")).strip().upper()
+                st_tag = " [이미Y]" if st_v == "Y" else (" [X]" if st_v == "X" else " [미납]")
+                return f"{c_tag} {it['name']} (₩{_safe_int(it.get('amount', 0)):,} · {it.get('dueDay') or '-'}일){st_tag}"
+
+            for idx_c, dep in enumerate(card_pending_list):
+                did = str(dep.get("id") or f"card_{idx_c}")
+                sender = str(dep.get("sender") or "카드사")
+                settled_amt = _safe_int(dep.get("amount", 0))
+                dep_date = str(dep.get("date") or today_d.isoformat())
+                rec_at = str(dep.get("receivedAt") or dep_date)
+                try:
+                    dep_dt = date.fromisoformat(dep_date)
+                    dep_year, dep_month = dep_dt.year, dep_dt.month
+                except Exception:
+                    dep_year, dep_month = today_d.year, today_d.month
+
+                target_m_init = _safe_int(dep.get("matchedMonth"), dep_month)
+                if not (1 <= target_m_init <= 12):
+                    target_m_init = dep_month
+
+                sel_m_key = f"card_mon_{did}_{wver}"
+                cur_sel_m = int(st.session_state.get(sel_m_key, target_m_init))
+                sug = _suggest_card_matches(dep, tuition_items, cfg, cur_sel_m, dep_date)
+                est = sug["est"]
+                orig_amt = est["orig"]
+                fee_amt = max(0, orig_amt - settled_amt)
+
+                with st.container(border=True):
+                    ct1, ct2 = st.columns([4.6, 1.6])
+                    ct1.markdown(
+                        f"💳 **{sender}** &nbsp;·&nbsp; 정산 **`₩{settled_amt:,}`** &nbsp;→&nbsp; "
+                        f"역산 원금 **`₩{orig_amt:,}`** &nbsp;`{est['cardType']}` *(수수료 ₩{fee_amt:,})*"
+                    )
+                    ct2.caption(f"🕒 {rec_at}")
+
+                    # 추천 배너 표시
+                    hints = []
+                    if sug["extra_exact"]:
+                        for ex in sug["extra_exact"]:
+                            ex_note = f" ({ex['note']})" if ex.get("note") else ""
+                            hints.append(f"👩 **외부/엄마 학생 일치:** `{ex['name']}` ₩{_safe_int(ex['amount']):,}{ex_note}")
+                    if sug["extra_combo"]:
+                        for ec in sug["extra_combo"]:
+                            ex = ec["extra"]
+                            hints.append(
+                                f"👩 **외부/엄마 학생 + 교재 추정:** `{ex['name']}` ₩{_safe_int(ex['amount']):,} + 책 ₩{ec['bookDiff']:,}"
+                            )
+                    if sug["unpaid_single_card"]:
+                        names_s = ", ".join(
+                            f"**{x['name']}**(납부일 {x.get('dueDay') or '-'}일)" for x in sug["unpaid_single_card"]
+                        )
+                        hints.append(f"🏫 **카드 미납 추천 ({cur_sel_m}월):** {names_s}")
+                    if sug["unpaid_multi_self"]:
+                        for grp in sug["unpaid_multi_self"]:
+                            hints.append("🏫 **복수 과목 합산 미납 추천:** " + " + ".join(f"**{r['name']}**" for r in grp))
+                    if sug["pair_combos"]:
+                        p_txts = [
+                            " + ".join(f"{x['name']}(₩{_safe_int(x.get('amount', 0)):,})" for x in pair)
+                            for pair in sug["pair_combos"]
+                        ]
+                        hints.append(f"🧩 **합산 정산 추정 (2건):** " + " / ".join(p_txts))
+                    if not hints and sug["unpaid_single_other"]:
+                        o_names = ", ".join(x["name"] for x in sug["unpaid_single_other"])
+                        hints.append(f"ℹ️ 일반 학생 중 동일 원비 미납: {o_names}")
+
+                    if hints:
+                        st.info("  \n".join(hints))
+
+                    paid_refs = [x["name"] for x in sug["paid_single_card"]] + [
+                        " + ".join(r["name"] for r in grp) for grp in sug["paid_multi_self"]
+                    ]
+                    if paid_refs:
+                        st.caption(f"참고 — {cur_sel_m}월 이미 `Y` 완료된 동일 원비 카드 학생: {', '.join(paid_refs)}")
+
+                    # 액션 행: 학생 멀티셀렉트 + 월 선택 + 버튼 3종
+                    ac1, ac2 = st.columns([4.4, 1.0])
+                    def_rows = [r for r in sug["default_row_nums"] if r in row_to_item]
+                    sel_rows = ac1.multiselect(
+                        "Y 반영할 학생 선택 (합산 정산 시 여러 명 선택 가능)",
+                        options=row_options,
+                        default=def_rows,
+                        format_func=lambda r, m=cur_sel_m: _fmt_card_stu_opt(r, m),
+                        key=f"card_stus_{did}_{wver}",
+                    )
+                    sel_m_card = ac2.selectbox(
+                        "반영 월",
+                        options=list(range(1, 13)),
+                        index=target_m_init - 1,
+                        format_func=lambda m: f"{m}월",
+                        key=sel_m_key,
+                    )
+
+                    sel_sum = sum(_safe_int(row_to_item[r].get("amount", 0)) for r in sel_rows if r in row_to_item)
+                    if sel_rows and orig_amt > 0:
+                        diff_c = orig_amt - sel_sum
+                        if diff_c == 0:
+                            st.caption(f"✅ 선택 원비 합계 **`₩{sel_sum:,}`** = 역산 원금 정확 일치")
+                        else:
+                            st.caption(f"⚠️ 선택 원비 합계 `₩{sel_sum:,}` (역산 원금 대비 차액 `{diff_c:+,}원`)")
+
+                    cb1, cb2, cb3 = st.columns([2.0, 1.8, 1.6])
+                    has_extra_hit = bool(sug["extra_exact"] or sug["extra_combo"])
+                    if cb1.button(
+                        f"✅ 선택 학생 Y 반영 ({len(sel_rows)}명)" if sel_rows else "✅ 선택 학생 Y 반영",
+                        key=f"card_ok_y_{did}",
+                        type="primary" if (sel_rows and not has_extra_hit) else "secondary",
+                        disabled=(len(sel_rows) == 0),
+                        use_container_width=True,
+                    ):
+                        try:
+                            applied_names = []
+                            for r_num in sel_rows:
+                                it_c = row_to_item[r_num]
+                                sheet_api.update_tuition(
+                                    year=dep_year,
+                                    row_num=int(r_num),
+                                    month=int(sel_m_card),
+                                    status="Y",
+                                    note="",
+                                    expected_name=str(it_c.get("rawName", "")),
+                                )
+                                applied_names.append(it_c["name"])
+
+                            dep["status"] = "card_applied"
+                            dep["estimatedOriginal"] = orig_amt
+                            dep["cardType"] = est["cardType"]
+                            dep["matchedStudent"] = " + ".join(applied_names)
+                            dep["matchedRowNum"] = int(sel_rows[0])
+                            dep["matchedRows"] = [int(r) for r in sel_rows]
+                            dep["matchedMonth"] = int(sel_m_card)
+                            dep["matchedYear"] = int(dep_year)
+                            dep["appliedNote"] = (
+                                f"💳 카드 원금 ₩{orig_amt:,}({est['cardType']}) → "
+                                f"{dep_year}년 {sel_m_card}월 '{' + '.join(applied_names)}' Y 반영 완료"
+                            )
+                            _apply_local_tuition_status(dep_year, [int(r) for r in sel_rows], int(sel_m_card), "Y")
+                            _save_queue(queue, f"카드 정산 '{' + '.join(applied_names)}' {sel_m_card}월 Y 반영 완료!")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"카드 원비 Y 반영 실패: {e}")
+
+                    extra_btn_lbl = (
+                        f"👩 {sug['extra_exact'][0]['name']} 정산 확인"
+                        if sug["extra_exact"]
+                        else (
+                            f"👩 {sug['extra_combo'][0]['extra']['name']}+책 확인"
+                            if sug["extra_combo"]
+                            else "👩 외부·엄마 정산 확인"
+                        )
+                    )
+                    if cb2.button(
+                        extra_btn_lbl,
+                        key=f"card_ok_ext_{did}",
+                        type="primary" if has_extra_hit else "secondary",
+                        help="내 학원 납부내역(Y)은 건드리지 않고 엄마 학생 등 외부 카드 정산 확인 완료로 처리합니다.",
+                        use_container_width=True,
+                    ):
+                        if sug["extra_exact"]:
+                            ex0 = sug["extra_exact"][0]
+                            ex_msg = f"👩 {ex0['name']} (₩{_safe_int(ex0['amount']):,}) 외부·엄마 카드 정산 확인 완료"
+                        elif sug["extra_combo"]:
+                            ec0 = sug["extra_combo"][0]
+                            ex_msg = (
+                                f"👩 {ec0['extra']['name']} (₩{_safe_int(ec0['extra']['amount']):,} + 책 ₩{ec0['bookDiff']:,}) "
+                                f"외부·엄마 카드 정산 확인 완료"
+                            )
+                        else:
+                            ex_msg = f"👩 외부·엄마 카드 정산 확인 완료 (역산 원금 ₩{orig_amt:,})"
+                        dep["status"] = "card_extra_checked"
+                        dep["estimatedOriginal"] = orig_amt
+                        dep["cardType"] = est["cardType"]
+                        dep["appliedNote"] = ex_msg
+                        _save_queue(queue, ex_msg)
+                        st.rerun()
+
+                    if cb3.button(
+                        "✔️ 이미 Y 반영됨",
+                        key=f"card_ok_chk_{did}",
+                        help="현장 결제 시 이미 시트에 Y를 체크해 둔 경우, 중복 반영 없이 확인 완료 처리합니다.",
+                        use_container_width=True,
+                    ):
+                        dep["status"] = "card_checked"
+                        dep["estimatedOriginal"] = orig_amt
+                        dep["cardType"] = est["cardType"]
+                        dep["appliedNote"] = f"✔️ 카드 정산 확인 완료 (역산 원금 ₩{orig_amt:,} · {est['cardType']} · 기존 Y 유지)"
+                        _save_queue(queue, "카드 정산 확인 완료로 처리했습니다.")
+                        st.rerun()
+
+    # ==========================================================================
     # TAB 2: 📚 교재 문자 예약 (발신 문자 자동 수신 + 빠른 출고 예약/문자 생성)
     # ==========================================================================
     with tab_book_sms:
@@ -1125,7 +1533,7 @@ def render():
     # TAB 3: ✅ 처리 로그 (자동 Y · 교재 매출/재고 · 시가샵 · 카드 정산 로그)
     # ==========================================================================
     with tab_log:
-        processed = [x for x in queue if x.get("status", "pending") != "pending"]
+        processed = processed_list
         if not processed:
             st.info("처리 완료된 입금 로그가 아직 없습니다.")
         else:
@@ -1142,10 +1550,10 @@ def render():
                 st.rerun()
 
             if log_filter == "💳 카드 정산":
-                all_cards = [x for x in processed if x.get("status") == "card_logged"]
+                all_cards = [x for x in processed if x.get("status") in ("card_applied", "card_extra_checked", "card_checked")]
                 st.info(
-                    f"💳 **이번 달({cur_ym}) 카드 정산 입금:** {len(sett_this_month)}건 · `₩{sett_sum_m:,}` "
-                    f"(누적 {len(all_cards)}건 · `₩{sum(_safe_int(x.get('amount', 0)) for x in all_cards):,}`)"
+                    f"💳 **이번 달({cur_ym}) 전체 카드 정산 입금:** {len(sett_this_month)}건 · `₩{sett_sum_m:,}` "
+                    f"(처리 완료 누적 {len(all_cards)}건 · `₩{sum(_safe_int(x.get('amount', 0)) for x in all_cards):,}`)"
                 )
 
             for idx, dep in enumerate(processed):
@@ -1158,7 +1566,7 @@ def render():
                     continue
                 if log_filter == "🚬 시가샵" and stt != "applied_cigar":
                     continue
-                if log_filter == "💳 카드 정산" and stt != "card_logged":
+                if log_filter == "💳 카드 정산" and stt not in ("card_applied", "card_extra_checked", "card_checked"):
                     continue
                 if log_filter == "🗑️ 무시됨" and stt != "ignored":
                     continue
@@ -1177,7 +1585,7 @@ def render():
                     undo_rows = dep.get("matchedRows") if isinstance(dep.get("matchedRows"), list) and dep.get("matchedRows") else (
                         [int(dep["matchedRowNum"])] if dep.get("matchedRowNum") else []
                     )
-                    if stt in ("auto_applied", "applied_academy") and undo_rows and dep.get("matchedMonth"):
+                    if stt in ("auto_applied", "applied_academy", "card_applied") and undo_rows and dep.get("matchedMonth"):
                         if lc2.button("↩️ Y취소·복구", key=f"dep_undo_y_{did}", use_container_width=True):
                             try:
                                 for r_num in undo_rows:
@@ -1199,8 +1607,12 @@ def render():
                                     dep.pop("appliedBookInfo", None)
                                     st.session_state.pop("dep_books_inv", None)
                                     st.session_state.pop("dep_book_requests", None)
-                                dep["status"] = "pending"
-                                dep["appliedNote"] = "Y 취소 후 확인 대기로 복구됨"
+                                dep["status"] = "card_logged" if stt == "card_applied" else "pending"
+                                dep["appliedNote"] = (
+                                    "Y 취소 후 카드 정산 대기로 복구됨"
+                                    if stt == "card_applied"
+                                    else "Y 취소 후 확인 대기로 복구됨"
+                                )
                                 _apply_local_tuition_status(
                                     _safe_int(dep.get("matchedYear"), today_d.year),
                                     undo_rows,
@@ -1230,6 +1642,12 @@ def render():
                                 st.rerun()
                             except Exception as e:
                                 st.error(f"책매출 취소 실패: {e}")
+                    elif stt in ("card_extra_checked", "card_checked"):
+                        if lc2.button("↩️ 카드대기 복구", key=f"dep_reopen_c_{did}", use_container_width=True):
+                            dep["status"] = "card_logged"
+                            dep["appliedNote"] = "카드 정산 확인 대기로 복구됨"
+                            _save_queue(queue, "카드 정산 확인 대기로 복구했습니다.")
+                            st.rerun()
                     else:
                         if lc2.button("↩️ 대기로 복구", key=f"dep_reopen_{did}", use_container_width=True):
                             dep["status"] = "pending"
@@ -1423,6 +1841,51 @@ def render():
                         new_ov[sn] = {"actualAmount": amt, "memo": mm}
                 cfg["tuitionOverrides"] = new_ov
                 _save_config(cfg, f"학생별 실입금액 예외 ({len(new_ov)}건)를 저장했습니다.")
+                st.rerun()
+
+        # 3-2b) 카드 결제 학생 & 외부(엄마 학생) 카드 고정 금액 관리
+        with st.container(border=True):
+            st.markdown("#### 💳 카드 결제 학생 & 외부(엄마 학생) 카드 정산 규칙")
+            st.caption(
+                "여기에 등록된 학생들을 카드 정산 입금 시 **최우선 추천 후보**로 띄워줍니다. "
+                "(복수 과목 수강생은 기본 이름만 적어두면 과학 행·합산 금액까지 자동 포함됩니다.)"
+            )
+            cur_cs_str = ", ".join(cfg.get("cardStudents", []))
+            new_cs_str = st.text_input(
+                "카드 결제 학생 목록 (쉼표 구분)",
+                value=cur_cs_str,
+                placeholder="예: 홍길동, 김철수",
+                key=f"dep_card_stus_{wver}",
+            )
+            ex_list = cfg.get("cardExtras", [])
+            ex_rows = [
+                {"이름": x.get("name", ""), "결제원금": _safe_int(x.get("amount", 0)), "메모": x.get("note", "")}
+                for x in ex_list
+            ]
+            ex_df = pd.DataFrame(ex_rows if ex_rows else [{"이름": "", "결제원금": 0, "메모": ""}])
+            ed_ex = st.data_editor(
+                ex_df,
+                num_rows="dynamic",
+                use_container_width=True,
+                hide_index=True,
+                column_config={
+                    "이름": st.column_config.TextColumn("외부/엄마 학생 이름"),
+                    "결제원금": st.column_config.NumberColumn("카드 결제 원금 (원)", min_value=0, step=10000),
+                    "메모": st.column_config.TextColumn("메모"),
+                },
+                key=f"dep_ed_card_ex_{wver}",
+            )
+            if st.button("💾 카드 결제 학생·외부 규칙 저장", key="dep_save_card_rules"):
+                cfg["cardStudents"] = list(dict.fromkeys(x.strip() for x in new_cs_str.split(",") if x.strip()))
+                new_ex = []
+                for _, r in ed_ex.iterrows():
+                    en = "" if pd.isna(r.get("이름")) else str(r.get("이름", "")).strip()
+                    ea = _safe_int(r.get("결제원금", 0))
+                    em = "" if pd.isna(r.get("메모")) else str(r.get("메모", "")).strip()
+                    if en and ea > 0:
+                        new_ex.append({"name": en, "amount": ea, "note": em})
+                cfg["cardExtras"] = new_ex
+                _save_config(cfg, f"카드 학생 {len(cfg['cardStudents'])}명 · 외부 카드 {len(new_ex)}건 저장 완료!")
                 st.rerun()
 
         # 3-3) 시가샵 미등록 단골 목록
