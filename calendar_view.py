@@ -667,10 +667,17 @@ def _get_events_on_date(
                 })
         for ab in sorted(absences.values(), key=lambda x: x.get("origTime", "")):
             if ab.get("origDate") == ds:
+                mk_d = str(ab.get("makeupDate") or "").strip()
+                mk_t = str(ab.get("makeupTime") or "").strip()
+                note_s = f" · {ab['note']}" if str(ab.get("note") or "").strip() else ""
+                if mk_d:
+                    ab_det = f"→ {mk_d[5:]} {mk_t} 보강 예정{note_s}".strip()
+                else:
+                    ab_det = f"보강 없음{note_s}"
                 out.append({
                     "kind": "absence",
                     "label": f"🚫 결석 {ab.get('student', '')}",
-                    "detail": f"→ {ab.get('makeupDate', '')[5:]} {ab.get('makeupTime', '')} 보강 예정",
+                    "detail": ab_det,
                     "done": False,
                 })
 
@@ -1279,7 +1286,7 @@ def _render_academy_mode_card(
         total_done = regular_done + mk_done
 
         sh1, sh2 = st.columns([5, 1.5])
-        status_extra = f" · 결석예정 {absent_count}명" if absent_count else ""
+        status_extra = f" · 결석 {absent_count}명" if absent_count else ""
         mk_extra = f" · 보강 {mk_done}/{mk_total}명" if mk_total else ""
         top_badge = " · `🟢 학원 운영 중`" if is_top else ""
         sh1.markdown(
@@ -1315,10 +1322,16 @@ def _render_academy_mode_card(
                         if nv != cur_v:
                             checks[chk_key] = nv
                             changed_stu = True
-                        if c_b.button("보강취소", key=f"del_mk_{k_pfx}_{sel_str}_{ab_key}", use_container_width=True):
-                            del absences[ab_key]
+                        if c_b.button(
+                            "보강취소",
+                            key=f"del_mk_{k_pfx}_{sel_str}_{ab_key}",
+                            help="보강 일정만 취소하고 원일정의 결석(보강 없음) 기록은 유지합니다.",
+                            use_container_width=True,
+                        ):
+                            absences[ab_key]["makeupDate"] = ""
+                            absences[ab_key]["makeupTime"] = ""
                             checks.pop(chk_key, None)
-                            _save_state(state, f"{stu_n} 보강 일정을 취소했습니다.")
+                            _save_state(state, f"{stu_n} 보강 일정만 취소했습니다 (원일정 결석 유지).")
                             st.rerun()
                     st.divider()
 
@@ -1329,30 +1342,22 @@ def _render_academy_mode_card(
                     for idx, name in enumerate(names):
                         ab_key = f"{sel_str}|{t_str}|{name}"
                         is_absent = ab_key in absences
-                        r1, r2 = st.columns([3.2, 1.8])
 
                         if is_absent:
+                            r1, r2, r3 = st.columns([3.0, 1.0, 1.0])
                             ab_info = absences[ab_key]
-                            mk_d_short = ab_info.get("makeupDate", "")[5:]
-                            mk_t_str = ab_info.get("makeupTime", "")
-                            r1.markdown(f"🚫 ~~{name}~~ &nbsp; `결석예정 → {mk_d_short} {mk_t_str} 보강`")
-                            if r2.button("결석해제", key=f"unab_{k_pfx}_{ab_key}_{idx}", use_container_width=True):
-                                del absences[ab_key]
-                                if st.session_state.get("pending_ab_key") == ab_key:
-                                    st.session_state.pop("pending_ab_key", None)
-                                _save_state(state, f"{name} 결석예정을 해제했습니다.")
-                                st.rerun()
-                        else:
-                            k = f"{t_str}|{name}"
-                            cur_v = bool(checks.get(k, False))
-                            nv = r1.checkbox(f"{name} (등원·프린트)", value=cur_v, key=f"stu_{k_pfx}_{sel_str}_{t_str}_{name}_{idx}_{wver}")
-                            if nv != cur_v:
-                                checks[k] = nv
-                                changed_stu = True
+                            mk_d_raw = str(ab_info.get("makeupDate") or "").strip()
+                            mk_t_str = str(ab_info.get("makeupTime") or "").strip()
+                            ab_note = str(ab_info.get("note") or "").strip()
+                            note_suffix = f" · {ab_note}" if ab_note else ""
+                            if mk_d_raw:
+                                ab_badge = f"결석 → {mk_d_raw[5:]} {mk_t_str} 보강{note_suffix}"
+                            else:
+                                ab_badge = f"결석 (보강 없음){note_suffix}"
+                            r1.markdown(f"🚫 ~~{name}~~ &nbsp; `{ab_badge}`")
 
-                            pending_selected = (st.session_state.get("pending_ab_key") == ab_key)
-                            ab_chk = r2.checkbox("결석예정", value=pending_selected, key=f"ab_chk_{k_pfx}_{ab_key}_{idx}_{wver}")
-                            if ab_chk and not pending_selected:
+                            mk_btn_lbl = "✏️ 보강" if mk_d_raw else "🔁 보강"
+                            if r2.button(mk_btn_lbl, key=f"ed_mk_{k_pfx}_{ab_key}_{idx}", use_container_width=True):
                                 st.session_state["pending_ab_key"] = ab_key
                                 st.session_state["pending_ab_meta"] = {
                                     "origDate": sel_str,
@@ -1360,9 +1365,42 @@ def _render_academy_mode_card(
                                     "student": name,
                                 }
                                 st.rerun()
-                            elif not ab_chk and pending_selected:
-                                st.session_state.pop("pending_ab_key", None)
-                                st.session_state.pop("pending_ab_meta", None)
+
+                            if r3.button("결석해제", key=f"unab_{k_pfx}_{ab_key}_{idx}", use_container_width=True):
+                                del absences[ab_key]
+                                if st.session_state.get("pending_ab_key") == ab_key:
+                                    st.session_state.pop("pending_ab_key", None)
+                                    st.session_state.pop("pending_ab_meta", None)
+                                _save_state(state, f"{name} 결석을 해제했습니다.", background=True)
+                                st.rerun()
+                        else:
+                            r1, r2 = st.columns([3.2, 1.8])
+                            k = f"{t_str}|{name}"
+                            cur_v = bool(checks.get(k, False))
+                            nv = r1.checkbox(f"{name} (등원·프린트)", value=cur_v, key=f"stu_{k_pfx}_{sel_str}_{t_str}_{name}_{idx}_{wver}")
+                            if nv != cur_v:
+                                checks[k] = nv
+                                changed_stu = True
+
+                            ab_chk = r2.checkbox("결석", value=False, key=f"ab_chk_{k_pfx}_{ab_key}_{idx}_{wver}")
+                            if ab_chk:
+                                # 체크 즉시 '결석 (보강 없음)' 상태로 저장 → 보강을 안 눌러도 결석이 유지됨
+                                absences[ab_key] = {
+                                    "origDate": sel_str,
+                                    "origTime": t_str,
+                                    "student": name,
+                                    "makeupDate": "",
+                                    "makeupTime": "",
+                                    "note": "",
+                                }
+                                checks.pop(k, None)
+                                st.session_state["pending_ab_key"] = ab_key
+                                st.session_state["pending_ab_meta"] = {
+                                    "origDate": sel_str,
+                                    "origTime": t_str,
+                                    "student": name,
+                                }
+                                _save_state(state, f"{name} 결석 처리됨 (보강 필요 시 우측에서 입력)", background=True)
                                 st.rerun()
 
                 if changed_stu:
@@ -1372,25 +1410,43 @@ def _render_academy_mode_card(
             with right_mk:
                 pending_key = st.session_state.get("pending_ab_key")
                 pending_meta = st.session_state.get("pending_ab_meta") or {}
-                if pending_key and pending_meta.get("origDate") == sel_str:
+                if pending_key and pending_meta.get("origDate") == sel_str and pending_key in absences:
+                    cur_ab = absences[pending_key]
+                    cur_mk_d_str = str(cur_ab.get("makeupDate") or "").strip()
+                    try:
+                        def_mk_d = date.fromisoformat(cur_mk_d_str) if cur_mk_d_str else (sel_d + timedelta(days=1))
+                    except Exception:
+                        def_mk_d = sel_d + timedelta(days=1)
+                    def_mk_t = str(cur_ab.get("makeupTime") or "").strip() or pending_meta["origTime"]
+                    def_mk_note = str(cur_ab.get("note") or "").strip()
+
                     with st.container(border=True):
-                        st.markdown(f"#### 📝 보강 일정 입력 — **{pending_meta['student']}**")
-                        st.caption(f"결석 수업: {pending_meta['origDate']} ({pending_meta['origTime']})")
-                        with st.form(f"makeup_form_{k_pfx}_{pending_key}"):
+                        st.markdown(f"#### 📝 결석 · 보강 설정 — **{pending_meta['student']}**")
+                        st.caption(
+                            f"결석 수업: {pending_meta['origDate']} ({pending_meta['origTime']}) · "
+                            f"{'현재 보강 ' + cur_mk_d_str + ' ' + def_mk_t if cur_mk_d_str else '✅ 결석(보강 없음)으로 저장됨'}"
+                        )
+                        with st.form(f"makeup_form_{k_pfx}_{pending_key}_{wver}"):
                             mk_date = st.date_input(
-                                "보강 날짜 선택",
-                                value=sel_d + timedelta(days=1),
-                                key=f"mk_date_{k_pfx}_{pending_key}",
+                                "보강 날짜 선택 (보강 있을 때만)",
+                                value=def_mk_d,
+                                key=f"mk_date_{k_pfx}_{pending_key}_{wver}",
                             )
                             mk_time = st.text_input(
                                 "보강 시간 (예: 1600)",
-                                value=pending_meta["origTime"],
-                                key=f"mk_time_{k_pfx}_{pending_key}",
+                                value=def_mk_t,
+                                key=f"mk_time_{k_pfx}_{pending_key}_{wver}",
                             )
-                            mk_note = st.text_input("메모 (선택)", placeholder="예: 시험 대비 보강", key=f"mk_note_{k_pfx}_{pending_key}")
+                            mk_note = st.text_input(
+                                "결석·보강 메모 (선택)",
+                                value=def_mk_note,
+                                placeholder="예: 가족 행사, 시험 대비 보강",
+                                key=f"mk_note_{k_pfx}_{pending_key}_{wver}",
+                            )
                             fc1, fc2 = st.columns(2)
-                            save_mk = fc1.form_submit_button("✅ 보강 반영", type="primary", use_container_width=True)
-                            cancel_mk = fc2.form_submit_button("취소", use_container_width=True)
+                            save_mk = fc1.form_submit_button("🔁 보강 반영", type="primary", use_container_width=True)
+                            no_mk = fc2.form_submit_button("🚫 보강 없음(결석만)", use_container_width=True)
+
                             if save_mk:
                                 norm_mk_t = _normalize_time_str(mk_time, allow_24=False) if mk_time.strip() else pending_meta["origTime"]
                                 if not norm_mk_t:
@@ -1409,22 +1465,37 @@ def _render_academy_mode_card(
                                     st.session_state.pop("pending_ab_meta", None)
                                     _save_state(
                                         state,
-                                        f"{pending_meta['student']} 결석예정 및 {mk_date.isoformat()} 보강이 반영되었습니다.",
+                                        f"{pending_meta['student']} 결석 및 {mk_date.isoformat()} {norm_mk_t} 보강이 반영되었습니다.",
                                     )
                                     st.rerun()
-                            if cancel_mk:
+
+                            if no_mk:
+                                absences[pending_key] = {
+                                    "origDate": pending_meta["origDate"],
+                                    "origTime": pending_meta["origTime"],
+                                    "student": pending_meta["student"],
+                                    "makeupDate": "",
+                                    "makeupTime": "",
+                                    "note": mk_note.strip(),
+                                }
+                                checks.pop(f"{pending_meta['origTime']}|{pending_meta['student']}", None)
                                 st.session_state.pop("pending_ab_key", None)
                                 st.session_state.pop("pending_ab_meta", None)
+                                _save_state(
+                                    state,
+                                    f"{pending_meta['student']} 보강 없이 결석 처리되었습니다.",
+                                    background=True,
+                                )
                                 st.rerun()
                 else:
                     with st.container(border=True):
                         st.markdown("**📌 예정된 보강 일정 전체**")
                         upcoming_abs = sorted(
-                            [(k, ab) for k, ab in absences.items() if ab.get("makeupDate", "") >= today_d.isoformat()],
+                            [(k, ab) for k, ab in absences.items() if str(ab.get("makeupDate") or "") >= today_d.isoformat()],
                             key=lambda x: (x[1].get("makeupDate", ""), x[1].get("makeupTime", "")),
                         )
                         if not upcoming_abs:
-                            st.caption("왼쪽 학생 옆의 [결석예정]을 체크하면 이곳에서 보강 날짜와 시간을 바로 지정할 수 있습니다.")
+                            st.caption("왼쪽 학생 옆의 [결석]을 체크하면 즉시 결석(보강 없음)으로 저장되며, 필요 시 이곳에서 보강 날짜와 시간을 추가할 수 있습니다.")
                         else:
                             for ab_key, ab in upcoming_abs:
                                 c_i1, c_i2 = st.columns([4, 1.2])
