@@ -563,14 +563,37 @@ def _guess_student_index(dep: dict, tuition_items: list[dict], payer_map: dict, 
     return 0
 
 
+def _is_truncated_book_price(assessed: int, amount: int) -> bool:
+    """산정가의 끝자리 절사/반올림(100원·1,000원 단위)과 입금액 일치 여부 확인."""
+    if assessed <= 0 or amount <= 0:
+        return False
+    return amount in {
+        assessed,
+        (assessed // 100) * 100,
+        int(round(assessed / 100.0)) * 100,
+        (assessed // 1000) * 1000,
+        int(round(assessed / 1000.0)) * 1000,
+    }
+
+
+def _strip_book_core(title: str) -> str:
+    s = str(title or "").lower()
+    s = s.replace("라이트쎈", "라이트 쎈").replace("개념유형", "개념+유형").replace("통과", "통합과학")
+    s = re.sub(r"\([^)]*\)", "", s)
+    s = re.sub(r"(초등|중등|중학|고등|수학|과학|기본|최신개정|상태|a급|b급|c급)", "", s)
+    s = re.sub(r"[\s+\-·•,._]+", "", s)
+    return s
+
+
 def _guess_book_index(dep: dict, books_inv: list[dict]) -> int:
-    """교재비 입금 건에 가장 적합한 재고 책 드롭다운 인덱스 추론 (0 = 매출만 반영)"""
+    """교재비 입금 건에 가장 적합한 재고 책 드롭다운 인덱스 추론 (책 이름 우선 + 끝자리 절사 금액 지원)."""
     if not books_inv:
         return 0
     s_title = _norm_str(dep.get("suggestedBookTitle", ""))
     s_grade = str(dep.get("suggestedBookGrade", "") or "").strip().upper()
     s_id = _safe_int(dep.get("suggestedBookId", 0))
 
+    # 1순위: 문자 예약 또는 입금 파싱으로 제안된 교재명 정확/핵심 일치
     if s_title:
         for i, b in enumerate(books_inv):
             if _norm_str(b.get("title", "")) == s_title and (not s_grade or str(b.get("grade", "")).upper() == s_grade):
@@ -578,17 +601,51 @@ def _guess_book_index(dep: dict, books_inv: list[dict]) -> int:
         for i, b in enumerate(books_inv):
             if _norm_str(b.get("title", "")) == s_title:
                 return i + 1
+        s_core = _strip_book_core(s_title)
+        if len(s_core) >= 4:
+            core_hits = [i + 1 for i, b in enumerate(books_inv) if _strip_book_core(b.get("title", "")) == s_core]
+            if len(core_hits) == 1:
+                return core_hits[0]
+
+    # 2순위: 제안된 교재 ID 일치
     if s_id:
         for i, b in enumerate(books_inv):
             if _safe_int(b.get("id", 0)) == s_id:
                 return i + 1
 
-    # Fallback: exact assessed price match ONLY if unique
+    # 3순위: 입금 적요/원문에 재고 책 핵심명이 직접 포함된 경우
+    memo_core = _strip_book_core(f"{dep.get('sender', '')} {dep.get('rawText', '')}")
+    if memo_core:
+        title_hits = []
+        for i, b in enumerate(books_inv):
+            bc = _strip_book_core(b.get("title", ""))
+            if len(bc) >= 4 and bc in memo_core:
+                title_hits.append(i + 1)
+        if len(title_hits) == 1:
+            return title_hits[0]
+
+    # 4순위: 산정가 정확 일치 (단일 품목일 때만)
     b_amt = _safe_int(dep.get("bookAmount", 0)) or _safe_int(dep.get("amount", 0))
     if b_amt > 0:
         exact_hits = [i + 1 for i, b in enumerate(books_inv) if _book_assessed_price(b) == b_amt]
         if len(exact_hits) == 1:
             return exact_hits[0]
+
+        # 5순위: 100원 단위 절사/반올림 일치 (예: 12,025 -> 12,000, 16,575 -> 16,500 · 단일 품목일 때만)
+        trunc100_hits = [
+            i + 1 for i, b in enumerate(books_inv)
+            if b_amt in {(_book_assessed_price(b) // 100) * 100, int(round(_book_assessed_price(b) / 100.0)) * 100}
+        ]
+        if len(trunc100_hits) == 1:
+            return trunc100_hits[0]
+
+        # 6순위: 1,000원 단위 절사/반올림 일치 (단일 품목일 때만)
+        trunc1k_hits = [
+            i + 1 for i, b in enumerate(books_inv)
+            if _is_truncated_book_price(_book_assessed_price(b), b_amt)
+        ]
+        if len(trunc1k_hits) == 1:
+            return trunc1k_hits[0]
     return 0
 
 
@@ -2199,19 +2256,26 @@ def render():
             if "dep_sms_sim_text" not in st.session_state:
                 st.session_state["dep_sms_sim_text"] = "어머니 길동이 오늘부터 오투 1-1 시작합니다. 책 16575원 이체 부탁드리겠습니다"
 
-            sp1, sp2 = st.columns(2)
+            sp1, sp2, sp3 = st.columns(3)
             sp1.button(
-                "📗 오투 1-1 샘플",
+                "📗 '책' 없음 + 절사 샘플",
                 key="sms_sim_p1",
                 on_click=_cb_apply_sms_preset,
-                args=("홍길동 모", "어머니 길동이 오늘부터 오투 1-1 시작합니다. 책 16575원 이체 부탁드리겠습니다"),
+                args=("홍길동 모", "어머니 길동이 개념+해결의법칙 3-1 시작하려 합니다. 12000원만 이체 주시면 감사드리겠습니다"),
                 use_container_width=True,
             )
             sp2.button(
-                "📘 라이트쎈 B급 샘플",
+                "📙 오투 1-1 절사 샘플",
                 key="sms_sim_p2",
                 on_click=_cb_apply_sms_preset,
-                args=("홍길동 모", "어머니 길동이 라이트쎈 공통수학 1 B급책 13500원 이체 부탁드립니다"),
+                args=("홍길동 모", "어머니 길동이 오늘부터 오투 1-1 시작합니다. 16500원 이체 부탁드리겠습니다"),
+                use_container_width=True,
+            )
+            sp3.button(
+                "📘 개념원리 샘플",
+                key="sms_sim_p3",
+                on_click=_cb_apply_sms_preset,
+                args=("홍길동 모", "어머니 개념원리 공통수학1 시작하려 합니다. 16000원 이체 부탁드립니다"),
                 use_container_width=True,
             )
             sms_c = st.text_input("수신 연락처 이름", key="dep_sms_sim_contact")
@@ -2237,10 +2301,12 @@ def render():
 
 ---
 
-**매크로 2 — 학부모 교재비 발신 문자 자동 예약 (2단계 신규)**
+**매크로 2 — 학부모 교재비 발신 문자 자동 예약 (`책` 생략 · 절사 금액 지원)**
 1. **발동 (Triggers):** `통화/SMS` → **`SMS 전송됨`**
    * **연락처:** `모든 연락처`
-   * **텍스트 내용:** **`포함`** → `이체` *(원비·일반 문자는 Apps Script가 6만원 미만 + 책/교재 키워드 기준으로 자동 걸러냅니다)*
+   * **텍스트 내용:** **`일치`** 선택 + **정규 표현식 일치 활성화** 체크 → 아래 1줄 입력
+     `(?s)(?=.*(?<![\d,])(?:[1-5]\d|[1-9]),?\d{3}\s*원)(?=.*(이체|입금|송금)).*`
+   * *(1,000원~59,999원 금액 + 이체/입금/송금이 들어간 문자만 감지하므로 `책` 단어를 안 붙여도 잡히고, 10만원 이상 원비·일반 대화는 자동 제외됩니다)*
 2. **동작 (Actions):** `웹 상호작용` → **`HTTP 요청`** (`GET`)
    * **URL:** 매크로 1과 동일한 Apps Script 배포 주소(`/exec`)
    * **쿼리 매개변수 5개:** `action`=`ingest_book_sms`, `token`=`API_TOKEN`, `contact`=`{sms_name}` *(매직텍스트: SMS 이름)*, `phone`=`{sms_number}` *(SMS 번호)*, `text`=`{sms_message}` *(SMS 메시지)*
