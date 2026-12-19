@@ -52,9 +52,123 @@ DEFAULT_SPEND_CARDS = [
     {"id": "mgs", "name": "하나 MG+S", "goal": 1000000, "noMin": False, "route": "매쓰플랫·기타"},
     {"id": "rpm", "name": "신한 RPM+ Platinum#", "goal": 1000000, "noMin": False, "route": "주유·상품권"},
     {"id": "hipoint", "name": "신한 Hi-Point (개인)", "goal": 1500000, "noMin": False, "route": "아파트 관리비·개인생활비"},
-    {"id": "lotte", "name": "롯데 LG헬로비전", "goal": 1000000, "noMin": False, "route": "생활 결제"},
-    {"id": "goat", "name": "BC 바로 GOAT", "goal": 1000000, "noMin": True, "route": "무실적 · 100만원 한도 적립"},
+    {"id": "lotte", "name": "롯데 LG헬로비전", "goal": 1000000, "noMin": False, "route": "상품권 100만 기본"},
+    {"id": "goat", "name": "BC 바로 GOAT", "goal": 1000000, "noMin": True, "route": "무실적 · 상품권 97.5만 기본"},
 ]
+
+RPM_VOUCHER_OPTIONS = [0, 700000, 800000, 900000]
+RPM_HIPOINT_LINK = {
+    0: 0,
+    700000: 200000,
+    800000: 100000,
+    900000: 0,
+}
+
+
+def _default_month_blocks() -> dict:
+    """매달 기본 적용되는 고정·선택 블록 상태 (LG헬로비전 100만 · 비씨 GOAT 97.5만 기본 ON)."""
+    return {
+        "lotteVoucher100": True,
+        "goatVoucher975": True,
+        "mrlife10": False,
+        "rpmVoucher": 0,       # 0 | 700000 | 800000 | 900000
+        "wowriIns": False,     # 건강보험·국민연금 442,920원
+        "wowriTel": False,     # 통신 70,000원
+    }
+
+
+def _normalize_month_blocks(raw) -> dict:
+    b = _default_month_blocks()
+    if isinstance(raw, dict):
+        if "lotteVoucher100" in raw:
+            b["lotteVoucher100"] = bool(raw["lotteVoucher100"])
+        if "goatVoucher975" in raw:
+            b["goatVoucher975"] = bool(raw["goatVoucher975"])
+        if "mrlife10" in raw:
+            b["mrlife10"] = bool(raw["mrlife10"])
+        if "rpmVoucher" in raw:
+            rv = _safe_sp_int(raw["rpmVoucher"], 0)
+            b["rpmVoucher"] = rv if rv in RPM_VOUCHER_OPTIONS else 0
+        if "wowriIns" in raw:
+            b["wowriIns"] = bool(raw["wowriIns"])
+        if "wowriTel" in raw:
+            b["wowriTel"] = bool(raw["wowriTel"])
+    return b
+
+
+def _resolve_spend_card_ids(cards: list[dict]) -> dict[str, str]:
+    """카드 목록의 ID/이름에서 고정·선택 블록 대상 카드 ID를 안전하게 매핑."""
+    roles = {"lotte": "", "goat": "", "mrlife": "", "rpm": "", "hipoint": "", "wowri": ""}
+    patterns = {
+        "lotte": ("lotte", ("헬로비전", "롯데", "lg")),
+        "goat": ("goat", ("goat",)),
+        "mrlife": ("mrlife", ("mr.life", "mrlife", "미스터라이프")),
+        "rpm": ("rpm", ("rpm",)),
+        "hipoint": ("hipoint", ("hi-point", "hipoint", "하이포인트")),
+        "wowri": ("wowri", ("wowri", "와우리")),
+    }
+    for role, (exact_id, kws) in patterns.items():
+        for c in cards or []:
+            cid = str(c.get("id") or "").strip()
+            if cid.lower() == exact_id:
+                roles[role] = cid
+                break
+        if not roles[role]:
+            for c in cards or []:
+                nm = str(c.get("name") or "").lower()
+                if any(kw in nm for kw in kws):
+                    roles[role] = str(c.get("id") or "").strip()
+                    break
+    return roles
+
+
+def _calc_block_breakdown(cards: list[dict], blocks: dict) -> tuple[dict[str, int], dict[str, list[str]]]:
+    """현재 선택된 블록으로부터 카드별 (자동 반영 금액, 배지 설명 리스트) 계산."""
+    b = _normalize_month_blocks(blocks)
+    rmap = _resolve_spend_card_ids(cards)
+    amts: dict[str, int] = {}
+    labels: dict[str, list[str]] = {}
+
+    def _add(role: str, amount: int, label: str):
+        cid = rmap.get(role, "")
+        if not cid or amount <= 0:
+            return
+        amts[cid] = amts.get(cid, 0) + amount
+        labels.setdefault(cid, []).append(label)
+
+    if b["lotteVoucher100"]:
+        _add("lotte", 1000000, "🎁 상품권 100만")
+    if b["goatVoucher975"]:
+        _add("goat", 975000, "🎁 상품권 97.5만")
+    if b["mrlife10"]:
+        _add("mrlife", 100000, "⚡ 10만 블록")
+    rv = int(b["rpmVoucher"])
+    if rv in (700000, 800000, 900000):
+        _add("rpm", rv, f"🎁 상품권 {rv // 10000}만")
+        hi_link = RPM_HIPOINT_LINK.get(rv, 0)
+        if hi_link > 0:
+            _add("hipoint", hi_link, f"🔁 RPM({rv // 10000}만) 연동 상품권 {hi_link // 10000}만")
+    if b["wowriIns"]:
+        _add("wowri", 442920, "🏥 건보·연금 442,920")
+    if b["wowriTel"]:
+        _add("wowri", 70000, "📱 통신 7만")
+
+    return amts, labels
+
+
+def _infer_legacy_blocks(cards: list[dict], entries: dict) -> dict:
+    """기존에 blocks 필드 없이 저장된 월(예: 2026-12)의 중복 합산을 막기 위한 초기 블록 추론."""
+    b = _default_month_blocks()
+    rmap = _resolve_spend_card_ids(cards)
+    lotte_id = rmap.get("lotte", "")
+    goat_id = rmap.get("goat", "")
+    if lotte_id and lotte_id in entries:
+        lp = _safe_sp_int((entries.get(lotte_id) or {}).get("plan", 0))
+        b["lotteVoucher100"] = (lp == 0 or lp >= 1000000)
+    if goat_id and goat_id in entries:
+        gp = _safe_sp_int((entries.get(goat_id) or {}).get("plan", 0))
+        b["goatVoucher975"] = (gp == 0 or gp >= 975000)
+    return b
 
 
 def _default_spend_state() -> dict:
@@ -126,7 +240,8 @@ def _normalize_spend_state(raw, fallback_ym: str | None = None) -> dict:
             entries[cid] = {"plan": plan, "actual": actual, "note": ""}
         if cards:
             out["cards"] = cards
-            out["months"][cur_ym] = {"memo": "", "entries": entries, "items": []}
+            inf_blocks = _infer_legacy_blocks(cards, entries)
+            out["months"][cur_ym] = {"memo": "", "blocks": inf_blocks, "entries": entries, "items": []}
         return out
 
     # 케이스 2: v2 월별 소비 계획 딕셔너리
@@ -185,14 +300,18 @@ def _normalize_spend_state(raw, fallback_ym: str | None = None) -> dict:
                         "recurring": bool(it.get("recurring", False)),
                         "memo": str(it.get("memo") or "").strip(),
                     })
+                if isinstance(m_obj.get("blocks"), dict):
+                    norm_blk = _normalize_month_blocks(m_obj["blocks"])
+                else:
+                    norm_blk = _infer_legacy_blocks(out["cards"], clean_ent)
                 clean_months[ym_s] = {
                     "memo": str(m_obj.get("memo") or "").strip(),
+                    "blocks": norm_blk,
                     "entries": clean_ent,
                     "items": clean_items,
                 }
             out["months"] = clean_months
         elif not raw.get("cards") and raw:
-            # 구버전 {card_id: amount} 단순 맵 폴백
             entries = {}
             for c in out["cards"]:
                 cid = c["id"]
@@ -200,37 +319,100 @@ def _normalize_spend_state(raw, fallback_ym: str | None = None) -> dict:
                     amt = _safe_sp_int(raw[cid])
                     entries[cid] = {"plan": amt if c["noMin"] else c["goal"], "actual": amt, "note": ""}
             if entries:
-                out["months"][cur_ym] = {"memo": "", "entries": entries, "items": []}
+                inf_blocks = _infer_legacy_blocks(out["cards"], entries)
+                out["months"][cur_ym] = {"memo": "", "blocks": inf_blocks, "entries": entries, "items": []}
 
         out["updatedAt"] = _safe_sp_int(raw.get("updatedAt", 0))
 
     return out
 
 
+def _build_default_month_entries(cards: list[dict], blocks: dict) -> dict:
+    """신규 월 기본 계획: 매달 고정 블록(LG헬로비전 100만 · 비씨 GOAT 97.5만) 자동 채움."""
+    blk_amts, _ = _calc_block_breakdown(cards, blocks)
+    entries = {}
+    for cid, amt in blk_amts.items():
+        if amt > 0:
+            entries[cid] = {"plan": amt, "actual": 0, "note": ""}
+    return entries
+
+
 def _peek_spend_month(spend_state: dict, ym: str) -> dict:
-    """읽기 전용: 특정 월의 소비 계획 객체 반환 (미등록 월은 빈 기본값)."""
+    """읽기 전용: 특정 월의 소비 계획 반환 (신규 월도 LG헬로비전 100만·GOAT 97.5만 기본 채움)."""
+    cards = spend_state.get("cards") or []
     raw = (spend_state.get("months") or {}).get(ym)
     if isinstance(raw, dict):
+        entries = {k: dict(v) for k, v in (raw.get("entries") or {}).items() if isinstance(v, dict)}
+        blocks = _normalize_month_blocks(raw["blocks"]) if isinstance(raw.get("blocks"), dict) else _infer_legacy_blocks(cards, entries)
+        blk_amts, _ = _calc_block_breakdown(cards, blocks)
+        # 기존 월에 고정 블록 카드 엔트리가 아예 비어 있으면 기본 블록 금액 채움
+        for cid, b_amt in blk_amts.items():
+            if cid not in entries and b_amt > 0:
+                entries[cid] = {"plan": b_amt, "actual": 0, "note": ""}
         return {
             "memo": str(raw.get("memo") or ""),
-            "entries": dict(raw.get("entries") or {}),
+            "blocks": blocks,
+            "entries": entries,
             "items": list(raw.get("items") or []),
         }
-    return {"memo": "", "entries": {}, "items": []}
+    def_blk = _default_month_blocks()
+    return {
+        "memo": "",
+        "blocks": def_blk,
+        "entries": _build_default_month_entries(cards, def_blk),
+        "items": [],
+    }
 
 
 def _ensure_spend_month(spend_state: dict, ym: str) -> dict:
-    """쓰기 전용: 특정 월 객체를 months에 생성 후 반환."""
+    """쓰기 전용: 특정 월 객체를 months에 생성(고정 블록 자동 채움 포함) 후 반환."""
+    cards = spend_state.get("cards") or []
     months = spend_state.setdefault("months", {})
     if ym not in months or not isinstance(months[ym], dict):
-        months[ym] = {"memo": "", "entries": {}, "items": []}
+        def_blk = _default_month_blocks()
+        months[ym] = {
+            "memo": "",
+            "blocks": def_blk,
+            "entries": _build_default_month_entries(cards, def_blk),
+            "items": [],
+        }
     m_obj = months[ym]
     m_obj.setdefault("memo", "")
     if not isinstance(m_obj.get("entries"), dict):
         m_obj["entries"] = {}
+    if not isinstance(m_obj.get("blocks"), dict):
+        m_obj["blocks"] = _infer_legacy_blocks(cards, m_obj["entries"])
+    else:
+        m_obj["blocks"] = _normalize_month_blocks(m_obj["blocks"])
+    blk_amts, _ = _calc_block_breakdown(cards, m_obj["blocks"])
+    for cid, b_amt in blk_amts.items():
+        if cid not in m_obj["entries"] and b_amt > 0:
+            m_obj["entries"][cid] = {"plan": b_amt, "actual": 0, "note": ""}
     if not isinstance(m_obj.get("items"), list):
         m_obj["items"] = []
     return m_obj
+
+
+def _apply_spend_blocks_change(spend_state: dict, ym: str, new_blocks: dict) -> dict:
+    """블록 선택 변경 시 이전 블록 대비 차액(delta)만 각 카드 계획에 정확히 증감 반영 (RPM↔하이포인트 자동 연동)."""
+    cards = spend_state.get("cards") or []
+    m_obj = _ensure_spend_month(spend_state, ym)
+    old_blk = _normalize_month_blocks(m_obj.get("blocks"))
+    nxt_blk = _normalize_month_blocks(new_blocks)
+
+    old_amts, _ = _calc_block_breakdown(cards, old_blk)
+    new_amts, _ = _calc_block_breakdown(cards, nxt_blk)
+
+    deltas: dict[str, int] = {}
+    for cid in set(old_amts.keys()) | set(new_amts.keys()):
+        delta = new_amts.get(cid, 0) - old_amts.get(cid, 0)
+        if delta != 0:
+            ent = m_obj["entries"].setdefault(cid, {"plan": 0, "actual": 0, "note": ""})
+            ent["plan"] = max(0, _safe_sp_int(ent.get("plan", 0)) + delta)
+            deltas[cid] = delta
+
+    m_obj["blocks"] = nxt_blk
+    return deltas
 
 
 def _bump_spend_ver():
@@ -282,18 +464,21 @@ def _save_spend_state(
 
 
 def _copy_spend_month_plan(spend_state: dict, src_ym: str, dst_ym: str) -> tuple[bool, str]:
-    """src_ym의 카드별 계획·메모 및 매월 반복 예정 항목을 dst_ym으로 복사 (기존 실제결제액은 유지)."""
+    """src_ym의 블록 선택·카드별 계획·메모 및 매월 반복 예정 항목을 dst_ym으로 복사 (기존 실제결제액은 유지)."""
     src = (spend_state.get("months") or {}).get(src_ym)
     if not isinstance(src, dict):
         return False, f"{src_ym}에 복사할 소비 계획이 없습니다."
 
+    cards = spend_state.get("cards") or []
+    src_peek = _peek_spend_month(spend_state, src_ym)
     dst = _ensure_spend_month(spend_state, dst_ym)
-    if src.get("memo") and not dst.get("memo"):
-        dst["memo"] = str(src.get("memo") or "")
+    if src_peek.get("memo") and not dst.get("memo"):
+        dst["memo"] = str(src_peek.get("memo") or "")
+    dst["blocks"] = _normalize_month_blocks(src_peek.get("blocks"))
 
-    src_entries = src.get("entries") or {}
+    src_entries = src_peek.get("entries") or {}
     copied_cards = 0
-    for c in spend_state.get("cards") or []:
+    for c in cards:
         cid = c["id"]
         se = src_entries.get(cid)
         if not isinstance(se, dict):
@@ -306,7 +491,6 @@ def _copy_spend_month_plan(spend_state: dict, src_ym: str, dst_ym: str) -> tuple
         }
         copied_cards += 1
 
-    # 매월 반복 체크된 세부 항목도 대상 월 날짜로 맞춰 복사 (중복 방지)
     existing_keys = {(x.get("cardId", ""), x.get("title", "")) for x in dst["items"]}
     try:
         dy, dm = [int(x) for x in dst_ym.split("-")[:2]]
@@ -316,7 +500,7 @@ def _copy_spend_month_plan(spend_state: dict, src_ym: str, dst_ym: str) -> tuple
 
     copied_items = 0
     base_ts = int(time.time() * 1000)
-    for idx_i, it in enumerate(src.get("items") or []):
+    for idx_i, it in enumerate(src_peek.get("items") or []):
         if not it.get("recurring"):
             continue
         k = (it.get("cardId", ""), it.get("title", ""))
@@ -340,7 +524,7 @@ def _copy_spend_month_plan(spend_state: dict, src_ym: str, dst_ym: str) -> tuple
         copied_items += 1
 
     extra = f" · 반복 항목 {copied_items}건 포함" if copied_items else ""
-    return True, f"{src_ym} 계획을 {dst_ym}으로 복사했습니다 (카드 {copied_cards}장{extra})."
+    return True, f"{src_ym} 계획(선택 블록 포함)을 {dst_ym}으로 복사했습니다 (카드 {copied_cards}장{extra})."
 
 
 def _summarize_spend_month(spend_state: dict, ym: str) -> dict:
@@ -387,8 +571,6 @@ def _summarize_spend_month(spend_state: dict, ym: str) -> dict:
         "itemCount": len(m_obj["items"]),
         "memo": m_obj["memo"],
     }
-
-
 
 def _now_kst() -> datetime:
     return datetime.now(KST)
@@ -2007,7 +2189,7 @@ def _cb_set_spend_ym(target_ym: str):
 
 
 def _render_spending_tab(spend_state: dict, today_d: date):
-    """월별 9카드 소비 계획 · 실적 추적 · 세부 예정 지출 관리"""
+    """월별 9카드 소비 계획 · 고정/선택 블록(RPM↔하이포인트 자동연동) · 실적 추적 · 세부 예정 지출 관리"""
     cur_ym = today_d.strftime("%Y-%m")
     if "cal_spend_ym" not in st.session_state:
         st.session_state["cal_spend_ym"] = cur_ym
@@ -2053,7 +2235,7 @@ def _render_spending_tab(spend_state: dict, today_d: date):
     if n5.button(
         f"📋 {prev_ym} 계획 복사",
         key="sp_copy_prev_btn",
-        help="직전 달의 카드별 소비 계획·메모와 매월 반복 지출 항목을 이 달로 복사합니다.",
+        help="직전 달의 선택 블록·카드별 소비 계획·메모와 매월 반복 지출 항목을 이 달로 복사합니다.",
         use_container_width=True,
     ):
         ok_cp, msg_cp = _copy_spend_month_plan(spend_state, prev_ym, sel_ym)
@@ -2067,15 +2249,17 @@ def _render_spending_tab(spend_state: dict, today_d: date):
         st.caption(f"**{sel_ym}** 카드 계획 일괄 도구")
         if st.button("🎯 기본 목표액으로 계획 채우기", key="sp_fill_goals", use_container_width=True):
             m_obj = _ensure_spend_month(spend_state, sel_ym)
+            blk_amts_g, _ = _calc_block_breakdown(spend_state.get("cards") or [], m_obj.get("blocks") or {})
             for c in spend_state.get("cards") or []:
                 cid = c["id"]
                 cur_e = m_obj["entries"].get(cid) or {"plan": 0, "actual": 0, "note": ""}
+                base_g = 0 if c.get("noMin") else _safe_sp_int(c.get("goal", 0))
                 m_obj["entries"][cid] = {
-                    "plan": 0 if c.get("noMin") else _safe_sp_int(c.get("goal", 0)),
+                    "plan": max(base_g, blk_amts_g.get(cid, 0)),
                     "actual": _safe_sp_int(cur_e.get("actual", 0)),
                     "note": str(cur_e.get("note") or ""),
                 }
-            _save_spend_state(spend_state, f"{sel_ym} 카드별 기본 실적 목표액으로 계획을 채웠습니다.", bump_inputs=True)
+            _save_spend_state(spend_state, f"{sel_ym} 카드별 기본 실적 목표액(고정 블록 유지)으로 채웠습니다.", bump_inputs=True)
             st.rerun()
 
         if st.button("✅ 실제 결제액 = 계획액으로 맞추기", key="sp_match_plan_actual", use_container_width=True):
@@ -2102,8 +2286,10 @@ def _render_spending_tab(spend_state: dict, today_d: date):
     # 2) 월간 핵심 KPI 4종
     cards = spend_state.get("cards") or []
     m_peek = _peek_spend_month(spend_state, sel_ym)
+    cur_blocks = _normalize_month_blocks(m_peek.get("blocks"))
     entries = m_peek["entries"]
     items_m = m_peek["items"]
+    blk_amts, blk_labels = _calc_block_breakdown(cards, cur_blocks)
     summ = _summarize_spend_month(spend_state, sel_ym)
 
     is_future_m = (sel_ym > cur_ym)
@@ -2133,6 +2319,90 @@ def _render_spending_tab(spend_state: dict, today_d: date):
         delta_color="normal" if under_cnt == 0 else "inverse",
     )
 
+    # 3) 🧱 이달 고정 · 선택 소비 블록 패널 (클릭 즉시 카드 계획 증감 · RPM ↔ 하이포인트 자동 연동)
+    with st.container(border=True):
+        blk_tot = sum(blk_amts.values())
+        st.markdown(f"**🧱 {sel_ym} 고정 · 선택 소비 블록** &nbsp; `현재 블록 합계 ₩{blk_tot:,}`")
+        st.caption("체크·선택 즉시 아래 카드의 **계획 금액**에 자동 증감 반영됩니다. (LG헬로비전 100만 · 비씨 GOAT 97.5만은 매달 기본 채움)")
+
+        bc1, bc2, bc3 = st.columns([1.15, 1.55, 1.30])
+        with bc1:
+            st.markdown("**🎁 매달 기본 고정 상품권**")
+            new_lotte_v = st.checkbox(
+                "LG 헬로비전 · 상품권 100만원",
+                value=cur_blocks["lotteVoucher100"],
+                key=f"sp_blk_lotte_{sel_ym}_{sver}",
+            )
+            new_goat_v = st.checkbox(
+                "BC GOAT · 상품권 975,000원",
+                value=cur_blocks["goatVoucher975"],
+                key=f"sp_blk_goat_{sel_ym}_{sver}",
+            )
+
+        with bc2:
+            st.markdown("**🔁 RPM 상품권 선택 → 하이포인트 자동 연동**")
+            rpm_fmt = {
+                0: "미선택",
+                700000: "70만 (하이+20만)",
+                800000: "80만 (하이+10만)",
+                900000: "90만 (하이+0)",
+            }
+            cur_rv = cur_blocks["rpmVoucher"] if cur_blocks["rpmVoucher"] in RPM_VOUCHER_OPTIONS else 0
+            new_rpm_v = st.radio(
+                "RPM 상품권 선택",
+                options=RPM_VOUCHER_OPTIONS,
+                index=RPM_VOUCHER_OPTIONS.index(cur_rv),
+                format_func=lambda v: rpm_fmt[v],
+                horizontal=True,
+                label_visibility="collapsed",
+                key=f"sp_blk_rpm_{sel_ym}_{sver}",
+            )
+            hi_auto_v = RPM_HIPOINT_LINK.get(new_rpm_v, 0)
+            if new_rpm_v > 0:
+                st.caption(f"→ 신한 RPM **+{new_rpm_v:,}원** · 신한 Hi-Point **+{hi_auto_v:,}원** 자동 배정")
+            else:
+                st.caption("70만 선택 시 하이포인트 +20만 / 80만 선택 시 하이포인트 +10만 자동 반영")
+
+        with bc3:
+            st.markdown("**📌 와우리 · 미스터라이프 선택 블록**")
+            new_wowri_ins = st.checkbox(
+                "와우리 · 건강보험·국민연금 (442,920원)",
+                value=cur_blocks["wowriIns"],
+                key=f"sp_blk_wins_{sel_ym}_{sver}",
+            )
+            new_wowri_tel = st.checkbox(
+                "와우리 · 통신비 (70,000원)",
+                value=cur_blocks["wowriTel"],
+                key=f"sp_blk_wtel_{sel_ym}_{sver}",
+            )
+            new_mrlife_10 = st.checkbox(
+                "미스터라이프 · 10만원 블록 (100,000원)",
+                value=cur_blocks["mrlife10"],
+                key=f"sp_blk_mr10_{sel_ym}_{sver}",
+            )
+
+        new_blocks_candidate = {
+            "lotteVoucher100": bool(new_lotte_v),
+            "goatVoucher975": bool(new_goat_v),
+            "mrlife10": bool(new_mrlife_10),
+            "rpmVoucher": int(new_rpm_v),
+            "wowriIns": bool(new_wowri_ins),
+            "wowriTel": bool(new_wowri_tel),
+        }
+        if new_blocks_candidate != cur_blocks:
+            _apply_spend_blocks_change(spend_state, sel_ym, new_blocks_candidate)
+            if new_blocks_candidate["rpmVoucher"] != cur_blocks["rpmVoucher"]:
+                rv_now = new_blocks_candidate["rpmVoucher"]
+                hi_now = RPM_HIPOINT_LINK.get(rv_now, 0)
+                if rv_now > 0:
+                    toast_m = f"{sel_ym} RPM 상품권 {rv_now // 10000}만 반영 (하이포인트 +{hi_now // 10000}만 자동 연동)"
+                else:
+                    toast_m = f"{sel_ym} RPM 상품권 선택을 해제했습니다."
+            else:
+                toast_m = f"{sel_ym} 선택 블록을 카드 계획에 즉시 반영했습니다."
+            _save_spend_state(spend_state, toast_m, bump_inputs=True, background=True)
+            st.rerun()
+
     # 카드별 세부 예정 항목 합계 맵 (참고 표시용)
     item_sum_by_card: dict[str, int] = {}
     for it in items_m:
@@ -2140,9 +2410,9 @@ def _render_spending_tab(spend_state: dict, today_d: date):
         if cid_i:
             item_sum_by_card[cid_i] = item_sum_by_card.get(cid_i, 0) + _safe_sp_int(it.get("amount", 0))
 
-    # 3) 카드별 월간 계획 · 실제 결제 입력 폼
+    # 4) 카드별 월간 계획 · 실제 결제 입력 폼
     mode_hint = (
-        f"**{sel_ym} (미래 월 계획 모드):** 각 카드의 **계획 금액**과 메모를 미리 세워 저장해 두세요."
+        f"**{sel_ym} (미래 월 계획 모드):** 위 블록에 더해 추가 지출이 있으면 각 카드의 **계획 금액**과 메모를 입력한 뒤 저장하세요."
         if is_future_m
         else f"**{sel_ym}:** 카드별 **계획 금액**과 **실제 결제액**을 수정한 뒤 하단 저장 버튼을 누르세요. (GOAT 카드는 무실적 100만원 한도형)"
     )
@@ -2159,15 +2429,21 @@ def _render_spending_tab(spend_state: dict, today_d: date):
             cur_actual = _safe_sp_int(cur_e.get("actual", 0))
             cur_note = str(cur_e.get("note") or "")
             item_sum = item_sum_by_card.get(cid, 0)
+            c_blk_tags = blk_labels.get(cid, [])
 
             with st.container(border=True):
                 r1, r2, r3, r4 = st.columns([2.7, 1.5, 1.5, 2.3])
                 tag = "무실적·한도형" if no_min else f"목표 {goal:,}원"
                 r1.markdown(f"**{c['name']}** &nbsp; `{tag}`")
-                route_s = c.get("route", "")
+                cap_parts = []
+                if c.get("route"):
+                    cap_parts.append(c["route"])
+                if c_blk_tags:
+                    cap_parts.append("🧱 " + " + ".join(c_blk_tags))
                 if item_sum > 0:
-                    route_s = f"{route_s} · 📌세부합계 ₩{item_sum:,}" if route_s else f"📌세부합계 ₩{item_sum:,}"
-                r1.caption(route_s)
+                    cap_parts.append(f"📌세부합계 ₩{item_sum:,}")
+                if cap_parts:
+                    r1.caption(" · ".join(cap_parts))
 
                 in_plan = r2.number_input(
                     "계획 금액(원)",
@@ -2240,25 +2516,25 @@ def _render_spending_tab(spend_state: dict, today_d: date):
 
     st.divider()
 
-    # 4) 이달 세부 예정 소비 항목 (날짜 지정 시 월간 달력 · 오늘 일정에도 자동 표시!)
+    # 5) 이달 세부 예정 소비 항목 (날짜 지정 시 월간 달력 · 오늘 일정에도 자동 표시!)
     with st.container(border=True):
         ih1, ih2 = st.columns([4.2, 2.0])
         ih1.markdown(f"#### 📌 {sel_ym} 세부 예정 지출 목록 ({len(items_m)}건 · 달력 자동 연동)")
         if items_m and ih2.button(
-            "🧮 세부 합계 → 카드 계획 반영",
+            "🧮 블록+세부 합계 → 계획 반영",
             key=f"sp_apply_items_plan_{sel_ym}",
-            help="아래 세부 예정 지출의 카드별 합계를 각 카드의 '계획 금액'에 자동 반영합니다.",
+            help="선택된 고정·선택 블록 금액과 아래 세부 예정 지출의 카드별 합계를 각 카드 '계획 금액'에 자동 반영합니다.",
             use_container_width=True,
         ):
             m_obj = _ensure_spend_month(spend_state, sel_ym)
             for cid_k, tot_v in item_sum_by_card.items():
                 cur_e = m_obj["entries"].get(cid_k) or {"plan": 0, "actual": 0, "note": ""}
                 m_obj["entries"][cid_k] = {
-                    "plan": int(tot_v),
+                    "plan": int(blk_amts.get(cid_k, 0) + tot_v),
                     "actual": _safe_sp_int(cur_e.get("actual", 0)),
                     "note": str(cur_e.get("note") or ""),
                 }
-            _save_spend_state(spend_state, f"세부 예정 지출 합계를 {sel_ym} 카드 계획에 반영했습니다.", bump_inputs=True)
+            _save_spend_state(spend_state, f"블록+세부 지출 합계를 {sel_ym} 카드 계획에 반영했습니다.", bump_inputs=True)
             st.rerun()
 
         st.caption("특정 날짜에 결제할 큰 지출(타이어 교체·세금·상품권·보험료 등)을 등록하면 **📆 월간 달력**과 **⏰ 오늘**에도 함께 표시됩니다.")
@@ -2350,7 +2626,7 @@ def _render_spending_tab(spend_state: dict, today_d: date):
                     _save_spend_state(spend_state, "세부 지출 항목을 삭제했습니다.", bump_inputs=True)
                     st.rerun()
 
-    # 5) 월별 소비 계획 · 실적 전체 요약표 (미리 세운 미래 월 한눈에 비교)
+    # 6) 월별 소비 계획 · 실적 전체 요약표 (미리 세운 미래 월 한눈에 비교)
     saved_yms = sorted((spend_state.get("months") or {}).keys())
     if saved_yms:
         with st.expander(f"📊 월별 소비 계획 · 실적 비교표 ({len(saved_yms)}개월 기록)", expanded=(len(saved_yms) >= 2)):
@@ -2374,7 +2650,7 @@ def _render_spending_tab(spend_state: dict, today_d: date):
                 df_disp[col_c] = df_disp[col_c].map(_fmt_krw_sp)
             st.dataframe(df_disp, use_container_width=True, hide_index=True)
 
-    # 6) 보유 카드 목록 마스터 편집 + 백업
+    # 7) 보유 카드 목록 마스터 편집
     with st.expander("⚙️ 보유 카드 목록 · 실적 목표액 편집 (추가 · 수정 · 삭제)", expanded=False):
         st.caption("카드를 새로 발급하거나 해지·목표 실적이 바뀔 때 여기서 수정하세요. (모든 월에 공통 적용)")
         card_df = pd.DataFrame([
