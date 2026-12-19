@@ -102,24 +102,6 @@ def _default_asset_full() -> dict:
     }
 
 
-def _default_cards() -> list[dict]:
-    return [
-        {"id": "wowri", "name": "우리 WOWRI", "goal": 600000, "noMin": False, "amount": 0, "cur": 0, "est": 0, "full": 600000, "route": "통신·건보·연금·가스"},
-        {"id": "seosan", "name": "우체국 서산사랑 체크", "goal": 300000, "noMin": False, "amount": 0, "cur": 0, "est": 0, "full": 300000, "route": "서산 지역 실사용"},
-        {"id": "mrlife", "name": "신한 Mr.Life (사업자)", "goal": 500000, "noMin": False, "amount": 0, "cur": 0, "est": 0, "full": 500000, "route": "학원 전기료·공과금"},
-        {"id": "onoff", "name": "BC 바로 On&Off", "goal": 600000, "noMin": False, "amount": 0, "cur": 0, "est": 0, "full": 600000, "route": "외식·국세"},
-        {"id": "mgs", "name": "하나 MG+S", "goal": 1000000, "noMin": False, "amount": 0, "cur": 0, "est": 0, "full": 1000000, "route": "매쓰플랫·기타"},
-        {"id": "rpm", "name": "신한 RPM+ Platinum#", "goal": 1000000, "noMin": False, "amount": 0, "cur": 0, "est": 0, "full": 1000000, "route": "주유·상품권"},
-        {"id": "hipoint", "name": "신한 Hi-Point (개인)", "goal": 1500000, "noMin": False, "amount": 0, "cur": 0, "est": 0, "full": 1500000, "route": "아파트 관리비·개인생활비"},
-        {"id": "lotte", "name": "롯데 LG헬로비전", "goal": 1000000, "noMin": False, "amount": 0, "cur": 0, "est": 0, "full": 1000000, "route": "생활 결제"},
-        {"id": "goat", "name": "BC 바로 GOAT", "goal": 1000000, "noMin": True, "amount": 0, "cur": 0, "est": 0, "full": 1000000, "route": "무실적 · 100만원 한도 적립"},
-    ]
-
-
-def _bump_spend_ver():
-    st.session_state["asset_spend_ver"] = int(st.session_state.get("asset_spend_ver", 0)) + 1
-
-
 def _bump_reload_ver():
     st.session_state["asset_reload_ver"] = int(st.session_state.get("asset_reload_ver", 0)) + 1
 
@@ -261,43 +243,6 @@ def _save_books(data: dict, msg: str = "학원 '책' 탭에 양방향 저장되�
             st.toast(f"☁️ {msg}")
         except Exception as e:
             st.error(f"학원 '책' 탭 저장 실패: {e}")
-    else:
-        st.toast("로컬 세션에 저장되었습니다.")
-
-
-def _load_spend(force: bool = False) -> list[dict]:
-    if "asset_spend_cards" in st.session_state and not force:
-        return st.session_state["asset_spend_cards"]
-
-    cards = _default_cards()
-    if sheet_api.is_configured():
-        try:
-            remote = sheet_api.get_kv("spending", force=force)
-            if isinstance(remote, list) and len(remote) > 0:
-                cards = remote
-            elif isinstance(remote, dict):
-                for c in cards:
-                    if c["id"] in remote:
-                        c["amount"] = _safe_int(remote[c["id"]], 0)
-        except Exception as e:
-            st.warning(f"카드 실적 불러오기 실패: {e}")
-
-    st.session_state["asset_spend_cards"] = cards
-    if force:
-        _bump_spend_ver()
-    return cards
-
-
-def _save_spend(cards: list[dict], msg: str = "카드 실적이 구글 시트에 저장되었습니다.", bump_inputs: bool = False):
-    st.session_state["asset_spend_cards"] = cards
-    if bump_inputs:
-        _bump_spend_ver()
-    if sheet_api.is_configured():
-        try:
-            sheet_api.set_kv("spending", cards)
-            st.toast(f"☁️ {msg}")
-        except Exception as e:
-            st.error(f"카드 실적 저장 실패: {e}")
     else:
         st.toast("로컬 세션에 저장되었습니다.")
 
