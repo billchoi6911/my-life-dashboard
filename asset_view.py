@@ -433,7 +433,6 @@ def _ensure_asset_loaded(force: bool = False):
     need = {
         "full": force or ("asset_full" not in st.session_state),
         "books": force or ("asset_books_data" not in st.session_state),
-        "spend": force or ("asset_spend_cards" not in st.session_state),
         "cf": force or ("asset_cigar_cf" not in st.session_state),
         "inv": need_inv,
     }
@@ -445,8 +444,6 @@ def _ensure_asset_loaded(force: bool = False):
         specs["full"] = ("kv", "asset_full")
     if need["books"]:
         specs["books"] = ("books", None)
-    if need["spend"]:
-        specs["spend"] = ("kv", "spending")
     if need["cf"]:
         specs["cf"] = ("cigar_cashflow", None)
     if need["inv"]:
@@ -480,23 +477,6 @@ def _ensure_asset_loaded(force: bool = False):
         elif not r.get("ok"):
             st.warning(f"학원 '책' 탭 불러오기 실패: {r.get('error', '')}")
         st.session_state["asset_books_data"] = b_data
-
-    if need["spend"]:
-        cards = _default_cards()
-        r = res_map.get("spend") or {}
-        if r.get("ok"):
-            remote = r.get("data")
-            if isinstance(remote, list) and len(remote) > 0:
-                cards = remote
-            elif isinstance(remote, dict):
-                for c in cards:
-                    if c["id"] in remote:
-                        c["amount"] = _safe_int(remote[c["id"]], 0)
-        elif not r.get("ok"):
-            st.warning(f"카드 실적 불러오기 실패: {r.get('error', '')}")
-        st.session_state["asset_spend_cards"] = cards
-        if force:
-            _bump_spend_ver()
 
     if need["cf"]:
         res_obj = {"live": False, "needsUpdate": False, "needsSheetId": False, "error": ""}
@@ -540,17 +520,15 @@ def render():
     _ensure_asset_loaded(force=False)
     data = _load_asset_full()
     books_data = _load_books()
-    cards = _load_spend()
     cigar_cf = _load_cigar_cashflow()
     cigar_live_inv = _load_cigar_live_inv()
     cg_view = _resolve_cigar_view_data(data.get("cigar", {}), cigar_cf, cigar_live_inv)
 
-    spend_ver = int(st.session_state.get("asset_spend_ver", 0))
     reload_ver = int(st.session_state.get("asset_reload_ver", 0))
 
     h1, h2 = st.columns([6, 1.5])
     with h1:
-        st.subheader("📊 자산 · 학원 · 시가샵 · 투자 · 소비 통합 대시보드")
+        st.subheader("📊 자산 · 학원 · 시가샵 · 투자 통합 대시보드")
     with h2:
         if st.button("🔄 전체 새로고침", key="asset_refresh_all", use_container_width=True):
             st.session_state.pop("cigar_items", None)
@@ -568,8 +546,9 @@ def render():
         "acad": "🏫 학원 (매출·교재)",
         "cigar": "🚬 시가샵 (현금흐름)",
         "inv": "📈 투자 (계좌·CFD)",
-        "spend": "💳 소비 (9카드)",
     }
+    if st.session_state.get("asset_active_tab") == "spend":
+        st.session_state["asset_active_tab"] = "ov"
     active_av_tab = st.radio(
         "자산 탭",
         list(av_tab_labels.keys()),
@@ -658,8 +637,10 @@ def render():
                                     data[sec].update(loaded[sec])
                             _bump_reload_ver()
                             _save_asset_full(data, "학원·시가샵·투자 과거 기록이 구글 시트에 모두 복원되었습니다!")
-                            if isinstance(loaded.get("spending"), list) and len(loaded["spending"]) > 0:
-                                _save_spend(loaded["spending"], "9카드 실적도 함께 복원되었습니다!", bump_inputs=True)
+                            if isinstance(loaded.get("spending"), (list, dict)) and loaded.get("spending"):
+                                if sheet_api.is_configured():
+                                    sheet_api.set_kv("spending", loaded["spending"])
+                                st.session_state.pop("cal_spend_state", None)
                             st.rerun()
                     except Exception as e:
                         st.error(f"JSON 복원 실패: {e}")
@@ -669,7 +650,6 @@ def render():
                 "academy": data["academy"],
                 "cigar": data["cigar"],
                 "invest": data["invest"],
-                "spending": cards,
             }
             st.download_button(
                 "📥 현재 자산 전체 기록 JSON 백업 다운로드",
@@ -1325,71 +1305,4 @@ def render():
             if st.button("💾 운용 메모 시트 저장", type="primary", key="save_strat_note"):
                 inv["strategyNote"] = note_in
                 _save_asset_full(data, "운용 원칙 메모가 구글 시트에 저장되었습니다.")
-                st.rerun()
-
-    # ==========================================================================
-    # TAB 5: 💳 소비 (9카드 실적 관리)
-    # ==========================================================================
-    elif active_av_tab == "spend":
-        total_spend = sum(_safe_int(c.get("amount", 0)) for c in cards)
-        total_goal = sum(_safe_int(c.get("goal", 0)) for c in cards if not c.get("noMin"))
-
-        s1, s2 = st.columns(2)
-        s1.metric("카드 총 결제 누적액", _fmt_krw(total_spend))
-        s2.metric("실적 조건 카드 목표 합계", _fmt_krw(total_goal))
-
-        # 프리셋 버튼 (현재 / 월말예상 / 전액달성) — spend_ver 증가로 입력칸 즉시 반영
-        p1, p2, p3, _ = st.columns([1.2, 1.2, 1.2, 3.4])
-        if p1.button("현재 실적 기준", key="sp_pre_cur", use_container_width=True):
-            for c in cards:
-                if "cur" in c:
-                    c["amount"] = _safe_int(c["cur"], 0)
-            _save_spend(cards, "현재 실적 프리셋을 적용했습니다.", bump_inputs=True)
-            st.rerun()
-        if p2.button("월말 예상 기준", key="sp_pre_est", use_container_width=True):
-            for c in cards:
-                if "est" in c:
-                    c["amount"] = _safe_int(c["est"], 0)
-            _save_spend(cards, "월말 예상 프리셋을 적용했습니다.", bump_inputs=True)
-            st.rerun()
-        if p3.button("전액 달성 기준", key="sp_pre_full", use_container_width=True):
-            for c in cards:
-                if "full" in c:
-                    c["amount"] = _safe_int(c["full"], 0)
-            _save_spend(cards, "전액 달성 프리셋을 적용했습니다.", bump_inputs=True)
-            st.rerun()
-
-        st.caption("각 카드의 이번 달 결제액을 수정한 뒤 **[💳 카드 실적 시트 저장]** 버튼을 누르세요. (GOAT 카드는 무실적 100만원 한도형)")
-        with st.form(f"spend_cards_form_{spend_ver}"):
-            updated_cards = []
-            for idx, c in enumerate(cards):
-                with st.container(border=True):
-                    r1, r2, r3 = st.columns([3.2, 2.0, 2.8])
-                    goal = _safe_int(c.get("goal", 0))
-                    amt = _safe_int(c.get("amount", 0))
-                    no_min = bool(c.get("noMin", False))
-                    tag = "무실적·한도형" if no_min else f"목표 {goal:,}원"
-                    r1.markdown(f"**{c['name']}** &nbsp; `{tag}`")
-                    r1.caption(c.get("route", ""))
-
-                    new_amt = r2.number_input(
-                        "현재 결제액(원)",
-                        min_value=0,
-                        max_value=50000000,
-                        value=amt,
-                        step=10000,
-                        key=f"sp_amt_{c['id']}_{idx}_{spend_ver}",
-                    )
-                    pct = min(1.0, new_amt / goal) if goal > 0 else 1.0
-                    rem = max(0, goal - new_amt)
-                    status_txt = f"한도 {pct*100:.0f}% 사용" if no_min else ("✅ 실적 달성!" if rem == 0 else f"잔여 {rem:,}원")
-                    r3.write(status_txt)
-                    r3.progress(pct)
-
-                    c_copy = dict(c)
-                    c_copy["amount"] = int(new_amt)
-                    updated_cards.append(c_copy)
-
-            if st.form_submit_button("💳 카드 실적 시트 저장", type="primary", use_container_width=True):
-                _save_spend(updated_cards)
                 st.rerun()

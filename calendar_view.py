@@ -44,6 +44,351 @@ DEFAULT_DAILY_TIMETABLE = [
     {"id": "dt-5", "start": "22:30", "end": "23:30", "title": "마감 정리 · 건강/소비 기록", "cat": "루틴", "memo": ""},
 ]
 
+DEFAULT_SPEND_CARDS = [
+    {"id": "wowri", "name": "우리 WOWRI", "goal": 600000, "noMin": False, "route": "통신·건보·연금·가스"},
+    {"id": "seosan", "name": "우체국 서산사랑 체크", "goal": 300000, "noMin": False, "route": "서산 지역 실사용"},
+    {"id": "mrlife", "name": "신한 Mr.Life (사업자)", "goal": 500000, "noMin": False, "route": "학원 전기료·공과금"},
+    {"id": "onoff", "name": "BC 바로 On&Off", "goal": 600000, "noMin": False, "route": "외식·국세"},
+    {"id": "mgs", "name": "하나 MG+S", "goal": 1000000, "noMin": False, "route": "매쓰플랫·기타"},
+    {"id": "rpm", "name": "신한 RPM+ Platinum#", "goal": 1000000, "noMin": False, "route": "주유·상품권"},
+    {"id": "hipoint", "name": "신한 Hi-Point (개인)", "goal": 1500000, "noMin": False, "route": "아파트 관리비·개인생활비"},
+    {"id": "lotte", "name": "롯데 LG헬로비전", "goal": 1000000, "noMin": False, "route": "생활 결제"},
+    {"id": "goat", "name": "BC 바로 GOAT", "goal": 1000000, "noMin": True, "route": "무실적 · 100만원 한도 적립"},
+]
+
+
+def _default_spend_state() -> dict:
+    return {
+        "version": 2,
+        "cards": [dict(c) for c in DEFAULT_SPEND_CARDS],
+        "months": {},
+        "updatedAt": 0,
+    }
+
+
+def _safe_sp_int(val, default: int = 0) -> int:
+    try:
+        if val is None or pd.isna(val):
+            return default
+        if isinstance(val, str):
+            val = val.replace(",", "").replace("₩", "").strip()
+            if not val:
+                return default
+        return max(0, int(round(float(val))))
+    except Exception:
+        return default
+
+
+def _fmt_krw_sp(val: int) -> str:
+    n = int(round(float(val or 0)))
+    return f"-₩{abs(n):,}" if n < 0 else f"₩{n:,}"
+
+
+def _shift_ym_str(ym: str, delta: int) -> str:
+    try:
+        y, m = [int(x) for x in str(ym).split("-")[:2]]
+        total = y * 12 + (m - 1) + int(delta)
+        ny, nm = divmod(total, 12)
+        return f"{ny:04d}-{nm + 1:02d}"
+    except Exception:
+        return _now_kst().strftime("%Y-%m")
+
+
+def _normalize_spend_state(raw, fallback_ym: str | None = None) -> dict:
+    """기존 단일월 리스트(spending) 및 v2 월별 계획 딕셔너리를 모두 손실 없이 정규화."""
+    cur_ym = fallback_ym or _now_kst().strftime("%Y-%m")
+    out = _default_spend_state()
+
+    # 케이스 1: 기존 자산 탭의 단일월 9카드 리스트 자동 마이그레이션
+    if isinstance(raw, list) and len(raw) > 0:
+        cards = []
+        entries = {}
+        seen_ids = set()
+        for idx, c in enumerate(raw):
+            if not isinstance(c, dict):
+                continue
+            cid = str(c.get("id") or f"card_{idx + 1}").strip()
+            if cid in seen_ids:
+                cid = f"{cid}_{idx + 1}"
+            seen_ids.add(cid)
+            goal = _safe_sp_int(c.get("goal", 0))
+            no_min = bool(c.get("noMin", False))
+            actual = _safe_sp_int(c.get("amount", 0))
+            est_v = _safe_sp_int(c.get("est", 0))
+            plan = est_v if est_v > 0 else (actual if no_min else goal)
+            cards.append({
+                "id": cid,
+                "name": str(c.get("name") or cid).strip(),
+                "goal": goal,
+                "noMin": no_min,
+                "route": str(c.get("route") or "").strip(),
+            })
+            entries[cid] = {"plan": plan, "actual": actual, "note": ""}
+        if cards:
+            out["cards"] = cards
+            out["months"][cur_ym] = {"memo": "", "entries": entries, "items": []}
+        return out
+
+    # 케이스 2: v2 월별 소비 계획 딕셔너리
+    if isinstance(raw, dict):
+        if isinstance(raw.get("cards"), list) and len(raw["cards"]) > 0:
+            cards = []
+            seen_ids = set()
+            for idx, c in enumerate(raw["cards"]):
+                if not isinstance(c, dict):
+                    continue
+                cid = str(c.get("id") or f"card_{idx + 1}").strip()
+                if cid in seen_ids:
+                    cid = f"{cid}_{idx + 1}"
+                seen_ids.add(cid)
+                cards.append({
+                    "id": cid,
+                    "name": str(c.get("name") or cid).strip(),
+                    "goal": _safe_sp_int(c.get("goal", 0)),
+                    "noMin": bool(c.get("noMin", False)),
+                    "route": str(c.get("route") or "").strip(),
+                })
+            if cards:
+                out["cards"] = cards
+
+        if isinstance(raw.get("months"), dict):
+            clean_months = {}
+            for ym_k, m_obj in raw["months"].items():
+                ym_s = str(ym_k or "").strip()
+                if not re.fullmatch(r"\d{4}-\d{2}", ym_s) or not isinstance(m_obj, dict):
+                    continue
+                entries_in = m_obj.get("entries") if isinstance(m_obj.get("entries"), dict) else {}
+                clean_ent = {}
+                for cid, ent in entries_in.items():
+                    if not isinstance(ent, dict):
+                        continue
+                    clean_ent[str(cid)] = {
+                        "plan": _safe_sp_int(ent.get("plan", 0)),
+                        "actual": _safe_sp_int(ent.get("actual", 0)),
+                        "note": str(ent.get("note") or "").strip(),
+                    }
+                items_in = m_obj.get("items") if isinstance(m_obj.get("items"), list) else []
+                clean_items = []
+                for it_idx, it in enumerate(items_in):
+                    if not isinstance(it, dict):
+                        continue
+                    title = str(it.get("title") or "").strip()
+                    if not title:
+                        continue
+                    clean_items.append({
+                        "id": str(it.get("id") or f"spi-{ym_s}-{it_idx}"),
+                        "date": str(it.get("date") or "").strip(),
+                        "cardId": str(it.get("cardId") or "").strip(),
+                        "title": title,
+                        "amount": _safe_sp_int(it.get("amount", 0)),
+                        "done": bool(it.get("done", False)),
+                        "recurring": bool(it.get("recurring", False)),
+                        "memo": str(it.get("memo") or "").strip(),
+                    })
+                clean_months[ym_s] = {
+                    "memo": str(m_obj.get("memo") or "").strip(),
+                    "entries": clean_ent,
+                    "items": clean_items,
+                }
+            out["months"] = clean_months
+        elif not raw.get("cards") and raw:
+            # 구버전 {card_id: amount} 단순 맵 폴백
+            entries = {}
+            for c in out["cards"]:
+                cid = c["id"]
+                if cid in raw:
+                    amt = _safe_sp_int(raw[cid])
+                    entries[cid] = {"plan": amt if c["noMin"] else c["goal"], "actual": amt, "note": ""}
+            if entries:
+                out["months"][cur_ym] = {"memo": "", "entries": entries, "items": []}
+
+        out["updatedAt"] = _safe_sp_int(raw.get("updatedAt", 0))
+
+    return out
+
+
+def _peek_spend_month(spend_state: dict, ym: str) -> dict:
+    """읽기 전용: 특정 월의 소비 계획 객체 반환 (미등록 월은 빈 기본값)."""
+    raw = (spend_state.get("months") or {}).get(ym)
+    if isinstance(raw, dict):
+        return {
+            "memo": str(raw.get("memo") or ""),
+            "entries": dict(raw.get("entries") or {}),
+            "items": list(raw.get("items") or []),
+        }
+    return {"memo": "", "entries": {}, "items": []}
+
+
+def _ensure_spend_month(spend_state: dict, ym: str) -> dict:
+    """쓰기 전용: 특정 월 객체를 months에 생성 후 반환."""
+    months = spend_state.setdefault("months", {})
+    if ym not in months or not isinstance(months[ym], dict):
+        months[ym] = {"memo": "", "entries": {}, "items": []}
+    m_obj = months[ym]
+    m_obj.setdefault("memo", "")
+    if not isinstance(m_obj.get("entries"), dict):
+        m_obj["entries"] = {}
+    if not isinstance(m_obj.get("items"), list):
+        m_obj["items"] = []
+    return m_obj
+
+
+def _bump_spend_ver():
+    st.session_state["cal_spend_ver"] = int(st.session_state.get("cal_spend_ver", 0)) + 1
+
+
+def _load_spend_state(force: bool = False) -> dict:
+    if "cal_spend_state" in st.session_state and not force:
+        return st.session_state["cal_spend_state"]
+    remote = None
+    if sheet_api.is_configured():
+        try:
+            remote = sheet_api.get_kv("spending", force=force)
+        except Exception as e:
+            st.warning(f"소비 계획 데이터를 불러오지 못했습니다: {e}")
+    sp = _normalize_spend_state(remote, fallback_ym=_now_kst().strftime("%Y-%m"))
+    st.session_state["cal_spend_state"] = sp
+    if force:
+        _bump_spend_ver()
+    return sp
+
+
+def _save_spend_state(
+    spend_state: dict,
+    msg: str = "월별 소비 계획이 구글 시트에 저장되었습니다.",
+    bump_inputs: bool = False,
+    background: bool = False,
+) -> bool:
+    spend_state["version"] = 2
+    spend_state["updatedAt"] = int(time.time() * 1000)
+    st.session_state["cal_spend_state"] = spend_state
+    if bump_inputs:
+        _bump_spend_ver()
+    if sheet_api.is_configured():
+        if background:
+            sheet_api.set_kv_async("spending", spend_state)
+            st.toast(f"⚡ {msg}")
+            return True
+        try:
+            sheet_api.set_kv("spending", spend_state)
+            st.toast(f"☁️ {msg}")
+            return True
+        except Exception as e:
+            st.error(f"소비 계획 저장 실패: {e}")
+            return False
+    else:
+        st.toast("로컬 세션에 저장되었습니다.")
+        return True
+
+
+def _copy_spend_month_plan(spend_state: dict, src_ym: str, dst_ym: str) -> tuple[bool, str]:
+    """src_ym의 카드별 계획·메모 및 매월 반복 예정 항목을 dst_ym으로 복사 (기존 실제결제액은 유지)."""
+    src = (spend_state.get("months") or {}).get(src_ym)
+    if not isinstance(src, dict):
+        return False, f"{src_ym}에 복사할 소비 계획이 없습니다."
+
+    dst = _ensure_spend_month(spend_state, dst_ym)
+    if src.get("memo") and not dst.get("memo"):
+        dst["memo"] = str(src.get("memo") or "")
+
+    src_entries = src.get("entries") or {}
+    copied_cards = 0
+    for c in spend_state.get("cards") or []:
+        cid = c["id"]
+        se = src_entries.get(cid)
+        if not isinstance(se, dict):
+            continue
+        cur_de = dst["entries"].get(cid) or {"plan": 0, "actual": 0, "note": ""}
+        dst["entries"][cid] = {
+            "plan": _safe_sp_int(se.get("plan", 0)),
+            "actual": _safe_sp_int(cur_de.get("actual", 0)),
+            "note": str(se.get("note") or ""),
+        }
+        copied_cards += 1
+
+    # 매월 반복 체크된 세부 항목도 대상 월 날짜로 맞춰 복사 (중복 방지)
+    existing_keys = {(x.get("cardId", ""), x.get("title", "")) for x in dst["items"]}
+    try:
+        dy, dm = [int(x) for x in dst_ym.split("-")[:2]]
+        last_d = calendar.monthrange(dy, dm)[1]
+    except Exception:
+        dy, dm, last_d = _now_kst().year, _now_kst().month, 28
+
+    copied_items = 0
+    base_ts = int(time.time() * 1000)
+    for idx_i, it in enumerate(src.get("items") or []):
+        if not it.get("recurring"):
+            continue
+        k = (it.get("cardId", ""), it.get("title", ""))
+        if k in existing_keys:
+            continue
+        new_d_str = ""
+        old_d = str(it.get("date") or "").strip()
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", old_d):
+            day_num = min(int(old_d[8:10]), last_d)
+            new_d_str = f"{dy:04d}-{dm:02d}-{day_num:02d}"
+        dst["items"].append({
+            "id": f"spi-{base_ts}-{idx_i}",
+            "date": new_d_str,
+            "cardId": str(it.get("cardId") or ""),
+            "title": str(it.get("title") or ""),
+            "amount": _safe_sp_int(it.get("amount", 0)),
+            "done": False,
+            "recurring": True,
+            "memo": str(it.get("memo") or ""),
+        })
+        copied_items += 1
+
+    extra = f" · 반복 항목 {copied_items}건 포함" if copied_items else ""
+    return True, f"{src_ym} 계획을 {dst_ym}으로 복사했습니다 (카드 {copied_cards}장{extra})."
+
+
+def _summarize_spend_month(spend_state: dict, ym: str) -> dict:
+    cards = spend_state.get("cards") or []
+    m_obj = _peek_spend_month(spend_state, ym)
+    entries = m_obj["entries"]
+
+    total_actual = 0
+    total_plan = 0
+    total_goal = 0
+    total_rem_goal = 0
+    min_card_cnt = 0
+    achieved_cnt = 0
+    under_plan_cards = []
+
+    for c in cards:
+        cid = c["id"]
+        goal = _safe_sp_int(c.get("goal", 0))
+        no_min = bool(c.get("noMin", False))
+        ent = entries.get(cid) or {}
+        act = _safe_sp_int(ent.get("actual", 0))
+        pln = _safe_sp_int(ent.get("plan", 0))
+
+        total_actual += act
+        total_plan += pln
+        if not no_min:
+            min_card_cnt += 1
+            total_goal += goal
+            if act >= goal and goal > 0:
+                achieved_cnt += 1
+            else:
+                total_rem_goal += max(0, goal - act)
+            if pln < goal:
+                under_plan_cards.append(c["name"])
+
+    return {
+        "totalActual": total_actual,
+        "totalPlan": total_plan,
+        "totalGoal": total_goal,
+        "totalRemGoal": total_rem_goal,
+        "minCardCnt": min_card_cnt,
+        "achievedCnt": achieved_cnt,
+        "underPlanCards": under_plan_cards,
+        "itemCount": len(m_obj["items"]),
+        "memo": m_obj["memo"],
+    }
+
+
 
 def _now_kst() -> datetime:
     return datetime.now(KST)
@@ -116,14 +461,16 @@ def _bump_widget_ver():
 
 
 def _ensure_calendar_loaded(year: int, force: bool = False):
-    """캘린더 상태 + 당해 학원비 납부내역을 병렬 1회 왕복으로 동시 로드."""
+    """캘린더 상태 + 당해 학원비 납부내역 + 월별 소비 계획을 병렬 1회 왕복으로 동시 로드."""
     t_cache = st.session_state.setdefault("cal_tuition_cache", {})
     need_cal = force or ("cal_state" not in st.session_state)
     need_tui = force or (year not in t_cache)
-    if not need_cal and not need_tui:
+    need_sp = force or ("cal_spend_state" not in st.session_state)
+    if not need_cal and not need_tui and not need_sp:
         return
     if not sheet_api.is_configured():
         st.session_state.setdefault("cal_state", _default_state())
+        st.session_state.setdefault("cal_spend_state", _default_spend_state())
         t_cache.setdefault(year, {
             "year": year, "sheetName": f"납부내역({year})", "exists": False,
             "items": [], "error": "", "needsAppsScriptUpdate": False,
@@ -135,6 +482,8 @@ def _ensure_calendar_loaded(year: int, force: bool = False):
         specs["calendar"] = ("kv", "calendar")
     if need_tui:
         specs["tuition"] = ("tuition", int(year))
+    if need_sp:
+        specs["spending"] = ("kv", "spending")
 
     res_map = sheet_api.fetch_parallel(specs, force=force)
     if need_cal:
@@ -168,6 +517,17 @@ def _ensure_calendar_loaded(year: int, force: bool = False):
             if "Unknown action" in err_s:
                 bundle["needsAppsScriptUpdate"] = True
         t_cache[year] = bundle
+
+    if need_sp:
+        sp_res = res_map.get("spending") or {}
+        cur_ym_fb = _now_kst().strftime("%Y-%m")
+        if sp_res.get("ok"):
+            st.session_state["cal_spend_state"] = _normalize_spend_state(sp_res.get("data"), fallback_ym=cur_ym_fb)
+        else:
+            st.warning(f"소비 계획 데이터를 불러오지 못했습니다: {sp_res.get('error', '')}")
+            st.session_state.setdefault("cal_spend_state", _default_spend_state())
+        if force:
+            _bump_spend_ver()
 
 
 def _load_state(force: bool = False) -> dict:
@@ -575,6 +935,8 @@ def _get_events_on_date(
     ref_today: date | None = None,
     include_excluded_tuition: bool = False,
     inc_voucher: bool = True,
+    spend_state: dict | None = None,
+    inc_spend: bool = True,
 ) -> list[dict]:
     """특정 날짜 d에 표시될 일정(개인·금융·보강·결석·원비납부)을 수집"""
     ds = d.isoformat()
@@ -751,6 +1113,26 @@ def _get_events_on_date(
                     "ev": ev,
                 })
 
+    if inc_spend and isinstance(spend_state, dict):
+        m_sp = (spend_state.get("months") or {}).get(ym)
+        if isinstance(m_sp, dict):
+            card_nm_map = {c["id"]: c.get("name", c["id"]) for c in (spend_state.get("cards") or [])}
+            for sp_it in m_sp.get("items") or []:
+                if str(sp_it.get("date") or "") == ds:
+                    c_nm = card_nm_map.get(sp_it.get("cardId", ""), "")
+                    amt_v = _safe_sp_int(sp_it.get("amount", 0))
+                    is_done_sp = bool(sp_it.get("done", False))
+                    c_part = f"[{c_nm}] " if c_nm else ""
+                    m_part = f" · {sp_it['memo']}" if sp_it.get("memo") else ""
+                    out.append({
+                        "kind": "spend_done" if is_done_sp else "spend",
+                        "label": f"{'✅' if is_done_sp else '💳'} {sp_it.get('title', '')} ({amt_v:,}원)",
+                        "detail": f"{c_part}소비 계획{m_part}",
+                        "done": is_done_sp,
+                        "spendItem": sp_it,
+                        "spendYm": ym,
+                    })
+
     return out
 
 
@@ -768,6 +1150,8 @@ def _render_month_grid_html(
     tuition_bundle: dict | None = None,
     inc_tuition: bool = True,
     inc_voucher: bool = True,
+    spend_state: dict | None = None,
+    inc_spend: bool = True,
 ) -> tuple[str, list[date]]:
     """일~토 7열 월간 달력 HTML 생성 및 해당 월 일정이 있는 날짜 목록 반환"""
     first_day = date(year, month, 1)
@@ -811,6 +1195,8 @@ def _render_month_grid_html(
     .tag-tuition_excluded { background: #f1f5f9; color: #64748b; border-left: 3px solid #94a3b8; }
     .tag-voucher { background: #f3e8ff; color: #6b21a8; border-left: 3px solid #9333ea; }
     .tag-voucher_done { background: #f0fdf4; color: #166534; border-left: 3px solid #22c55e; }
+    .tag-spend { background: #ecfeff; color: #155e75; border-left: 3px solid #06b6d4; }
+    .tag-spend_done { background: #f0fdf4; color: #166534; border-left: 3px solid #22c55e; }
     .mcal-more { font-size: 10px; font-weight: 700; color: #64748b; padding-left: 2px; }
     </style>
     """
@@ -854,6 +1240,8 @@ def _render_month_grid_html(
             ref_today=today_d,
             include_excluded_tuition=False,
             inc_voucher=inc_voucher,
+            spend_state=spend_state,
+            inc_spend=inc_spend,
         )
         if not is_other and evs:
             event_dates_in_month.append(d)
@@ -1608,11 +1996,440 @@ def _move_student_slot(
     return True, f"'{student_name}' 학생을 {src_lbl} → {dst_lbl}(으)로 이동했습니다."
 
 
+
+def _cb_shift_spend_ym(delta: int):
+    cur = st.session_state.get("cal_spend_ym", _now_kst().strftime("%Y-%m"))
+    st.session_state["cal_spend_ym"] = _shift_ym_str(cur, delta)
+
+
+def _cb_set_spend_ym(target_ym: str):
+    st.session_state["cal_spend_ym"] = target_ym
+
+
+def _render_spending_tab(spend_state: dict, today_d: date):
+    """월별 9카드 소비 계획 · 실적 추적 · 세부 예정 지출 관리"""
+    cur_ym = today_d.strftime("%Y-%m")
+    if "cal_spend_ym" not in st.session_state:
+        st.session_state["cal_spend_ym"] = cur_ym
+    if "cal_spend_ver" not in st.session_state:
+        st.session_state["cal_spend_ver"] = 0
+    sver = st.session_state["cal_spend_ver"]
+
+    # 선택 가능한 월 목록: 현재월 -3개월 ~ +12개월 + 기존 저장된 월 전체
+    ym_set = {_shift_ym_str(cur_ym, d) for d in range(-3, 13)}
+    for k_m in (spend_state.get("months") or {}).keys():
+        ym_set.add(k_m)
+    ym_set.add(st.session_state["cal_spend_ym"])
+    ym_opts = sorted(ym_set)
+
+    def _fmt_ym_opt(ym_v: str) -> str:
+        tags = []
+        if ym_v == cur_ym:
+            tags.append("이번달")
+        m_d = (spend_state.get("months") or {}).get(ym_v)
+        if isinstance(m_d, dict):
+            has_p = any(_safe_sp_int(e.get("plan", 0)) > 0 for e in (m_d.get("entries") or {}).values())
+            has_a = any(_safe_sp_int(e.get("actual", 0)) > 0 for e in (m_d.get("entries") or {}).values())
+            if has_a:
+                tags.append("기록됨")
+            elif has_p or m_d.get("items"):
+                tags.append("계획됨")
+        return f"{ym_v} ({' · '.join(tags)})" if tags else ym_v
+
+    # 1) 상단 월 이동 & 빠른 계획 도구 바
+    n1, n2, n3, n4, n5, n6 = st.columns([0.9, 2.2, 0.9, 0.9, 1.7, 1.7])
+    n1.button("◀ 이전달", key="sp_prev_ym", on_click=_cb_shift_spend_ym, args=(-1,), use_container_width=True)
+    sel_ym = n2.selectbox(
+        "계획 월 선택",
+        options=ym_opts,
+        format_func=_fmt_ym_opt,
+        label_visibility="collapsed",
+        key="cal_spend_ym",
+    )
+    n3.button("다음달 ▶", key="sp_next_ym", on_click=_cb_shift_spend_ym, args=(1,), use_container_width=True)
+    n4.button("이번달", key="sp_cur_ym", on_click=_cb_set_spend_ym, args=(cur_ym,), use_container_width=True)
+
+    prev_ym = _shift_ym_str(sel_ym, -1)
+    if n5.button(
+        f"📋 {prev_ym} 계획 복사",
+        key="sp_copy_prev_btn",
+        help="직전 달의 카드별 소비 계획·메모와 매월 반복 지출 항목을 이 달로 복사합니다.",
+        use_container_width=True,
+    ):
+        ok_cp, msg_cp = _copy_spend_month_plan(spend_state, prev_ym, sel_ym)
+        if ok_cp:
+            _save_spend_state(spend_state, msg_cp, bump_inputs=True)
+            st.rerun()
+        else:
+            st.warning(msg_cp)
+
+    with n6.popover("⚡ 빠른 계획 채우기", use_container_width=True):
+        st.caption(f"**{sel_ym}** 카드 계획 일괄 도구")
+        if st.button("🎯 기본 목표액으로 계획 채우기", key="sp_fill_goals", use_container_width=True):
+            m_obj = _ensure_spend_month(spend_state, sel_ym)
+            for c in spend_state.get("cards") or []:
+                cid = c["id"]
+                cur_e = m_obj["entries"].get(cid) or {"plan": 0, "actual": 0, "note": ""}
+                m_obj["entries"][cid] = {
+                    "plan": 0 if c.get("noMin") else _safe_sp_int(c.get("goal", 0)),
+                    "actual": _safe_sp_int(cur_e.get("actual", 0)),
+                    "note": str(cur_e.get("note") or ""),
+                }
+            _save_spend_state(spend_state, f"{sel_ym} 카드별 기본 실적 목표액으로 계획을 채웠습니다.", bump_inputs=True)
+            st.rerun()
+
+        if st.button("✅ 실제 결제액 = 계획액으로 맞추기", key="sp_match_plan_actual", use_container_width=True):
+            m_obj = _ensure_spend_month(spend_state, sel_ym)
+            for c in spend_state.get("cards") or []:
+                cid = c["id"]
+                cur_e = m_obj["entries"].get(cid) or {"plan": 0, "actual": 0, "note": ""}
+                pln = _safe_sp_int(cur_e.get("plan", 0))
+                m_obj["entries"][cid] = {
+                    "plan": pln,
+                    "actual": pln,
+                    "note": str(cur_e.get("note") or ""),
+                }
+            _save_spend_state(spend_state, f"{sel_ym} 실제 결제액을 계획액과 동일하게 반영했습니다.", bump_inputs=True)
+            st.rerun()
+
+        if st.button("🧹 이달 실제 결제액 0으로 초기화", key="sp_reset_actual", use_container_width=True):
+            m_obj = _ensure_spend_month(spend_state, sel_ym)
+            for cid, ent in m_obj["entries"].items():
+                ent["actual"] = 0
+            _save_spend_state(spend_state, f"{sel_ym} 실제 결제액을 0원으로 초기화했습니다.", bump_inputs=True)
+            st.rerun()
+
+    # 2) 월간 핵심 KPI 4종
+    cards = spend_state.get("cards") or []
+    m_peek = _peek_spend_month(spend_state, sel_ym)
+    entries = m_peek["entries"]
+    items_m = m_peek["items"]
+    summ = _summarize_spend_month(spend_state, sel_ym)
+
+    is_future_m = (sel_ym > cur_ym)
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric(
+        f"💳 {sel_ym} 실제 결제액",
+        _fmt_krw_sp(summ["totalActual"]),
+        f"실적 달성 {summ['achievedCnt']}/{summ['minCardCnt']}장",
+    )
+    plan_diff = summ["totalPlan"] - summ["totalGoal"]
+    plan_delta = f"목표 대비 {'+' if plan_diff >= 0 else ''}{_fmt_krw_sp(plan_diff)}"
+    k2.metric(
+        f"🗓️ {sel_ym} 소비 계획 합계",
+        _fmt_krw_sp(summ["totalPlan"]),
+        plan_delta,
+    )
+    k3.metric(
+        "⏳ 실적 채우기 잔여",
+        _fmt_krw_sp(summ["totalRemGoal"]),
+        "✅ 전 카드 달성!" if summ["totalRemGoal"] == 0 else f"조건 목표 {_fmt_krw_sp(summ['totalGoal'])}",
+    )
+    under_cnt = len(summ["underPlanCards"])
+    k4.metric(
+        "📋 계획 충족 여부",
+        "전 카드 충족 ✓" if under_cnt == 0 else f"계획 미달 {under_cnt}장",
+        f"세부 예정 {summ['itemCount']}건" if under_cnt == 0 else ", ".join(summ["underPlanCards"][:2]),
+        delta_color="normal" if under_cnt == 0 else "inverse",
+    )
+
+    # 카드별 세부 예정 항목 합계 맵 (참고 표시용)
+    item_sum_by_card: dict[str, int] = {}
+    for it in items_m:
+        cid_i = str(it.get("cardId") or "")
+        if cid_i:
+            item_sum_by_card[cid_i] = item_sum_by_card.get(cid_i, 0) + _safe_sp_int(it.get("amount", 0))
+
+    # 3) 카드별 월간 계획 · 실제 결제 입력 폼
+    mode_hint = (
+        f"**{sel_ym} (미래 월 계획 모드):** 각 카드의 **계획 금액**과 메모를 미리 세워 저장해 두세요."
+        if is_future_m
+        else f"**{sel_ym}:** 카드별 **계획 금액**과 **실제 결제액**을 수정한 뒤 하단 저장 버튼을 누르세요. (GOAT 카드는 무실적 100만원 한도형)"
+    )
+    st.caption(mode_hint)
+
+    with st.form(f"cal_spend_form_{sel_ym}_{sver}"):
+        edited_entries = {}
+        for idx, c in enumerate(cards):
+            cid = c["id"]
+            goal = _safe_sp_int(c.get("goal", 0))
+            no_min = bool(c.get("noMin", False))
+            cur_e = entries.get(cid) or {}
+            cur_plan = _safe_sp_int(cur_e.get("plan", 0))
+            cur_actual = _safe_sp_int(cur_e.get("actual", 0))
+            cur_note = str(cur_e.get("note") or "")
+            item_sum = item_sum_by_card.get(cid, 0)
+
+            with st.container(border=True):
+                r1, r2, r3, r4 = st.columns([2.7, 1.5, 1.5, 2.3])
+                tag = "무실적·한도형" if no_min else f"목표 {goal:,}원"
+                r1.markdown(f"**{c['name']}** &nbsp; `{tag}`")
+                route_s = c.get("route", "")
+                if item_sum > 0:
+                    route_s = f"{route_s} · 📌세부합계 ₩{item_sum:,}" if route_s else f"📌세부합계 ₩{item_sum:,}"
+                r1.caption(route_s)
+
+                in_plan = r2.number_input(
+                    "계획 금액(원)",
+                    min_value=0,
+                    max_value=50000000,
+                    value=cur_plan,
+                    step=10000,
+                    key=f"sp_pln_{sel_ym}_{cid}_{idx}_{sver}",
+                )
+                in_actual = r3.number_input(
+                    "실제 결제액(원)",
+                    min_value=0,
+                    max_value=50000000,
+                    value=cur_actual,
+                    step=10000,
+                    key=f"sp_act_{sel_ym}_{cid}_{idx}_{sver}",
+                )
+
+                with r4:
+                    if no_min:
+                        pct = min(1.0, cur_actual / goal) if goal > 0 else 1.0
+                        st.write(f"한도 {pct * 100:.0f}% 사용 · 계획 ₩{cur_plan:,}")
+                        st.progress(pct)
+                    else:
+                        act_pct = min(1.0, cur_actual / goal) if goal > 0 else 1.0
+                        pln_pct = min(1.0, cur_plan / goal) if goal > 0 else 1.0
+                        rem_act = max(0, goal - cur_actual)
+                        rem_pln = max(0, goal - cur_plan)
+                        if rem_act == 0 and goal > 0:
+                            st.write(f"✅ 실적 달성! (계획 ₩{cur_plan:,})")
+                            st.progress(1.0)
+                        elif is_future_m and cur_actual == 0:
+                            if rem_pln == 0 and goal > 0:
+                                st.write(f"🗓️ 계획 충족 (₩{cur_plan:,})")
+                            else:
+                                st.write(f"⚠️ 계획 부족 (-₩{rem_pln:,})")
+                            st.progress(pln_pct)
+                        else:
+                            pln_tag = "계획✓" if rem_pln == 0 else f"계획-{rem_pln:,}"
+                            st.write(f"잔여 ₩{rem_act:,} · `{pln_tag}`")
+                            st.progress(act_pct)
+
+                in_note = st.text_input(
+                    "이달 계획 메모",
+                    value=cur_note,
+                    placeholder="예: 상품권 50만 + 주유 50만, 자동차보험, 타이어 교체 등",
+                    label_visibility="collapsed",
+                    key=f"sp_nt_{sel_ym}_{cid}_{idx}_{sver}",
+                )
+
+                edited_entries[cid] = {
+                    "plan": int(in_plan),
+                    "actual": int(in_actual),
+                    "note": in_note.strip(),
+                }
+
+        m_memo_in = st.text_input(
+            f"📝 {sel_ym} 월간 소비 총괄 메모 (선택)",
+            value=m_peek["memo"],
+            placeholder="예: 1월 부가세 분납 · 설 선물 지출 · 상품권 교환 배분",
+            key=f"sp_mmemo_{sel_ym}_{sver}",
+        )
+
+        if st.form_submit_button(f"💾 {sel_ym} 카드 계획 · 실적 시트 저장", type="primary", use_container_width=True):
+            m_obj = _ensure_spend_month(spend_state, sel_ym)
+            m_obj["entries"] = edited_entries
+            m_obj["memo"] = m_memo_in.strip()
+            _save_spend_state(spend_state, f"{sel_ym} 카드 계획 및 실적을 저장했습니다.", bump_inputs=True)
+            st.rerun()
+
+    st.divider()
+
+    # 4) 이달 세부 예정 소비 항목 (날짜 지정 시 월간 달력 · 오늘 일정에도 자동 표시!)
+    with st.container(border=True):
+        ih1, ih2 = st.columns([4.2, 2.0])
+        ih1.markdown(f"#### 📌 {sel_ym} 세부 예정 지출 목록 ({len(items_m)}건 · 달력 자동 연동)")
+        if items_m and ih2.button(
+            "🧮 세부 합계 → 카드 계획 반영",
+            key=f"sp_apply_items_plan_{sel_ym}",
+            help="아래 세부 예정 지출의 카드별 합계를 각 카드의 '계획 금액'에 자동 반영합니다.",
+            use_container_width=True,
+        ):
+            m_obj = _ensure_spend_month(spend_state, sel_ym)
+            for cid_k, tot_v in item_sum_by_card.items():
+                cur_e = m_obj["entries"].get(cid_k) or {"plan": 0, "actual": 0, "note": ""}
+                m_obj["entries"][cid_k] = {
+                    "plan": int(tot_v),
+                    "actual": _safe_sp_int(cur_e.get("actual", 0)),
+                    "note": str(cur_e.get("note") or ""),
+                }
+            _save_spend_state(spend_state, f"세부 예정 지출 합계를 {sel_ym} 카드 계획에 반영했습니다.", bump_inputs=True)
+            st.rerun()
+
+        st.caption("특정 날짜에 결제할 큰 지출(타이어 교체·세금·상품권·보험료 등)을 등록하면 **📆 월간 달력**과 **⏰ 오늘**에도 함께 표시됩니다.")
+
+        card_id_list = [c["id"] for c in cards]
+        card_lbl_map = {c["id"]: c["name"] for c in cards}
+
+        try:
+            sy, sm = [int(x) for x in sel_ym.split("-")[:2]]
+            def_item_date = today_d if sel_ym == cur_ym else date(sy, sm, 1)
+        except Exception:
+            def_item_date = today_d
+
+        with st.form(f"add_spend_item_{sel_ym}_{sver}", clear_on_submit=True):
+            ic1, ic2, ic3, ic4 = st.columns([1.4, 2.0, 2.2, 1.4])
+            sp_i_date = ic1.date_input("결제 예정일", value=def_item_date)
+            sp_i_card = ic2.selectbox("사용 카드", options=card_id_list, format_func=lambda cid: card_lbl_map.get(cid, cid))
+            sp_i_title = ic3.text_input("지출 항목명", placeholder="예: 타이어 교체 / 아파트 관리비 / 부가세")
+            sp_i_amt = ic4.number_input("예상 금액(원)", min_value=0, max_value=50000000, value=100000, step=10000)
+            ic5, ic6, ic7 = st.columns([3.4, 1.4, 1.4])
+            sp_i_memo = ic5.text_input("메모 (선택)", placeholder="예: 할부/일시불, 결제처 등")
+            sp_i_rec = ic6.checkbox("매월 반복(복사 시 포함)", value=False)
+            with ic7:
+                st.write("")
+                add_sp_it = st.form_submit_button("➕ 항목 추가", type="primary", use_container_width=True)
+
+            if add_sp_it and sp_i_title.strip() and sp_i_amt > 0:
+                target_item_ym = sp_i_date.strftime("%Y-%m")
+                m_obj = _ensure_spend_month(spend_state, target_item_ym)
+                m_obj["items"].append({
+                    "id": f"spi-{int(time.time() * 1000)}",
+                    "date": sp_i_date.isoformat(),
+                    "cardId": sp_i_card,
+                    "title": sp_i_title.strip(),
+                    "amount": int(sp_i_amt),
+                    "done": False,
+                    "recurring": bool(sp_i_rec),
+                    "memo": sp_i_memo.strip(),
+                })
+                _save_spend_state(spend_state, f"'{sp_i_title.strip()}' ({target_item_ym}) 지출 계획을 추가했습니다.", bump_inputs=True)
+                st.rerun()
+
+        if not items_m:
+            st.caption(f"{sel_ym}에 등록된 세부 예정 지출이 없습니다.")
+        else:
+            sorted_sp_items = sorted(items_m, key=lambda x: (bool(x.get("done")), x.get("date", ""), x.get("title", "")))
+            for it_idx, sp_it in enumerate(sorted_sp_items):
+                sp_id = sp_it.get("id", f"row_{it_idx}")
+                is_done_sp = bool(sp_it.get("done", False))
+                c_nm = card_lbl_map.get(sp_it.get("cardId", ""), sp_it.get("cardId", ""))
+                amt_v = _safe_sp_int(sp_it.get("amount", 0))
+                rec_tag = " · `🔁 매월반복`" if sp_it.get("recurring") else ""
+                strike = "~~" if is_done_sp else ""
+                sc1, sc2, sc3 = st.columns([4.4, 1.5, 0.7])
+                sc1.markdown(
+                    f"• `{sp_it.get('date', sel_ym)}` **{c_nm}** — {strike}**{sp_it.get('title', '')}** (`₩{amt_v:,}`){strike}{rec_tag}"
+                )
+                if sp_it.get("memo"):
+                    sc1.caption(f"  {sp_it['memo']}")
+
+                btn_lbl = "↩️ 취소(-실제)" if is_done_sp else "✅ 결제(+실제)"
+                if sc2.button(
+                    btn_lbl,
+                    key=f"sp_it_tog_{sel_ym}_{sp_id}_{it_idx}",
+                    type="secondary" if is_done_sp else "primary",
+                    help="클릭 시 완료 상태를 바꾸고 해당 카드의 실제 결제액에도 금액을 자동 가감합니다.",
+                    use_container_width=True,
+                ):
+                    m_obj = _ensure_spend_month(spend_state, sel_ym)
+                    tgt = next((x for x in m_obj["items"] if x.get("id") == sp_id), None)
+                    if tgt is not None:
+                        new_done = not bool(tgt.get("done", False))
+                        tgt["done"] = new_done
+                        cid_t = str(tgt.get("cardId") or "")
+                        if cid_t:
+                            ent_t = m_obj["entries"].setdefault(cid_t, {"plan": 0, "actual": 0, "note": ""})
+                            cur_a = _safe_sp_int(ent_t.get("actual", 0))
+                            ent_t["actual"] = (cur_a + amt_v) if new_done else max(0, cur_a - amt_v)
+                        _save_spend_state(
+                            spend_state,
+                            f"'{tgt['title']}' {'결제 완료(+실제 반영)' if new_done else '완료 취소(-실제 차감)'} 저장!",
+                            bump_inputs=True,
+                        )
+                        st.rerun()
+
+                if sc3.button("🗑️", key=f"sp_it_del_{sel_ym}_{sp_id}_{it_idx}", use_container_width=True):
+                    m_obj = _ensure_spend_month(spend_state, sel_ym)
+                    m_obj["items"] = [x for x in m_obj["items"] if x.get("id") != sp_id]
+                    _save_spend_state(spend_state, "세부 지출 항목을 삭제했습니다.", bump_inputs=True)
+                    st.rerun()
+
+    # 5) 월별 소비 계획 · 실적 전체 요약표 (미리 세운 미래 월 한눈에 비교)
+    saved_yms = sorted((spend_state.get("months") or {}).keys())
+    if saved_yms:
+        with st.expander(f"📊 월별 소비 계획 · 실적 비교표 ({len(saved_yms)}개월 기록)", expanded=(len(saved_yms) >= 2)):
+            ov_rows = []
+            for ym_k in saved_yms:
+                s_k = _summarize_spend_month(spend_state, ym_k)
+                ov_rows.append({
+                    "월": ym_k,
+                    "계획 합계": s_k["totalPlan"],
+                    "실제 결제액": s_k["totalActual"],
+                    "실적 달성": f"{s_k['achievedCnt']}/{s_k['minCardCnt']}장",
+                    "실적 잔여": s_k["totalRemGoal"],
+                    "계획 미달 카드": "모두 충족 ✓" if not s_k["underPlanCards"] else ", ".join(s_k["underPlanCards"]),
+                    "메모": s_k["memo"],
+                })
+            df_sp_ov = pd.DataFrame(ov_rows)
+            if len(ov_rows) >= 2:
+                st.bar_chart(df_sp_ov.set_index("월")[["계획 합계", "실제 결제액"]])
+            df_disp = df_sp_ov.copy()
+            for col_c in ("계획 합계", "실제 결제액", "실적 잔여"):
+                df_disp[col_c] = df_disp[col_c].map(_fmt_krw_sp)
+            st.dataframe(df_disp, use_container_width=True, hide_index=True)
+
+    # 6) 보유 카드 목록 마스터 편집 + 백업
+    with st.expander("⚙️ 보유 카드 목록 · 실적 목표액 편집 (추가 · 수정 · 삭제)", expanded=False):
+        st.caption("카드를 새로 발급하거나 해지·목표 실적이 바뀔 때 여기서 수정하세요. (모든 월에 공통 적용)")
+        card_df = pd.DataFrame([
+            {
+                "ID": c.get("id", ""),
+                "카드명": c.get("name", ""),
+                "목표실적(원)": _safe_sp_int(c.get("goal", 0)),
+                "무실적형": bool(c.get("noMin", False)),
+                "주사용처": c.get("route", ""),
+            }
+            for c in cards
+        ])
+        ed_cards = st.data_editor(
+            card_df,
+            num_rows="dynamic",
+            use_container_width=True,
+            hide_index=True,
+            column_config={
+                "ID": st.column_config.TextColumn("고유ID (비우면 자동생성)"),
+                "카드명": st.column_config.TextColumn("카드명"),
+                "목표실적(원)": st.column_config.NumberColumn("목표 실적(원)", min_value=0, step=100000),
+                "무실적형": st.column_config.CheckboxColumn("무실적·한도형"),
+                "주사용처": st.column_config.TextColumn("주 사용처 메모"),
+            },
+            key=f"cal_ed_cards_{sver}",
+        )
+        if st.button("💾 보유 카드 목록 저장", type="primary", key="cal_save_cards_master"):
+            new_cards = []
+            used_ids = set()
+            for idx_c, r in ed_cards.iterrows():
+                nm = "" if pd.isna(r.get("카드명")) else str(r.get("카드명", "")).strip()
+                if not nm:
+                    continue
+                cid = "" if pd.isna(r.get("ID")) else str(r.get("ID", "")).strip()
+                if not cid or cid in used_ids:
+                    cid = f"card_{idx_c + 1}_{int(time.time()) % 1000}"
+                used_ids.add(cid)
+                new_cards.append({
+                    "id": cid,
+                    "name": nm,
+                    "goal": _safe_sp_int(r.get("목표실적(원)", 0)),
+                    "noMin": False if pd.isna(r.get("무실적형")) else bool(r.get("무실적형")),
+                    "route": "" if pd.isna(r.get("주사용처")) else str(r.get("주사용처", "")).strip(),
+                })
+            if new_cards:
+                spend_state["cards"] = new_cards
+                _save_spend_state(spend_state, f"보유 카드 목록 ({len(new_cards)}장)을 저장했습니다.", bump_inputs=True)
+                st.rerun()
+
 def render():
     now = _now_kst()
     today_d = now.date()
     _ensure_calendar_loaded(today_d.year, force=False)
     state = _load_state()
+    spend_state = _load_spend_state()
 
     if "cal_sel_date" not in st.session_state:
         st.session_state["cal_sel_date"] = today_d
@@ -1634,7 +2451,7 @@ def render():
 
     h1, h2 = st.columns([6, 1.5])
     with h1:
-        st.subheader("📅 나의 D-Day & 학원·금융 캘린더")
+        st.subheader("📅 나의 D-Day · 학원 · 금융 · 소비 캘린더")
     with h2:
         if st.button("🔄 시트 새로고침", key="cal_refresh", use_container_width=True):
             st.session_state["cal_tuition_cache"] = {}
@@ -1654,9 +2471,13 @@ def render():
     ]
     voucher_tab_lbl = f"🎫 상품권 교환 ({len(v_pending_all)}건)" if v_pending_all else "🎫 상품권 교환"
 
+    cur_sp_summ = _summarize_spend_month(spend_state, today_d.strftime("%Y-%m"))
+    spend_tab_lbl = f"💳 소비 계획 ({cur_sp_summ['achievedCnt']}/{cur_sp_summ['minCardCnt']})" if cur_sp_summ["minCardCnt"] > 0 else "💳 소비 계획"
+
     cal_tab_labels = {
         "today": "⏰ 오늘",
         "month": "📆 월간 달력",
+        "spend": spend_tab_lbl,
         "tuition": tuition_tab_lbl,
         "voucher": voucher_tab_lbl,
         "dday": f"⏳ D-Day ({len(state['personal'])})",
@@ -1854,9 +2675,39 @@ def render():
                     if v.get("date") == sel_str and v.get("status") != "취소"
                 ]
 
-                if not day_items and not makeups_today and not due_on_sel and not vouchers_on_sel:
+                sel_ym_sp = sel_d.strftime("%Y-%m")
+                sp_items_on_sel = [
+                    it for it in (_peek_spend_month(spend_state, sel_ym_sp).get("items") or [])
+                    if str(it.get("date") or "") == sel_str
+                ]
+
+                if not day_items and not makeups_today and not due_on_sel and not vouchers_on_sel and not sp_items_on_sel:
                     st.caption("등록된 일정이 없습니다.")
                 else:
+                    if sp_items_on_sel:
+                        c_nm_map_t = {c["id"]: c.get("name", c["id"]) for c in (spend_state.get("cards") or [])}
+                        for sp_i_idx, sp_i in enumerate(sp_items_on_sel):
+                            is_sd = bool(sp_i.get("done", False))
+                            cn_t = c_nm_map_t.get(sp_i.get("cardId", ""), "")
+                            am_t = _safe_sp_int(sp_i.get("amount", 0))
+                            c_lbl_t = f"[{cn_t}] " if cn_t else ""
+                            nv_sp = st.checkbox(
+                                f"💳 {c_lbl_t}{sp_i.get('title', '')} (₩{am_t:,})",
+                                value=is_sd,
+                                key=f"today_sp_{sel_str}_{sp_i.get('id', sp_i_idx)}_{wver}",
+                            )
+                            if nv_sp != is_sd:
+                                m_obj_t = _ensure_spend_month(spend_state, sel_ym_sp)
+                                tgt_t = next((x for x in m_obj_t["items"] if x.get("id") == sp_i.get("id")), None)
+                                if tgt_t is not None:
+                                    tgt_t["done"] = nv_sp
+                                    cid_tt = str(tgt_t.get("cardId") or "")
+                                    if cid_tt:
+                                        ent_tt = m_obj_t["entries"].setdefault(cid_tt, {"plan": 0, "actual": 0, "note": ""})
+                                        cur_aa = _safe_sp_int(ent_tt.get("actual", 0))
+                                        ent_tt["actual"] = (cur_aa + am_t) if nv_sp else max(0, cur_aa - am_t)
+                                    _save_spend_state(spend_state, f"'{tgt_t['title']}' 소비 상태를 저장했습니다.", bump_inputs=True, background=True)
+                                    st.rerun()
                     if vouchers_on_sel:
                         for v_idx, v in enumerate(vouchers_on_sel):
                             is_vd = (v.get("status") == "교환완료")
@@ -1936,14 +2787,15 @@ def render():
         m3.button("다음달 ▶", key="mcal_next", on_click=_cb_shift_month, args=(1,), use_container_width=True)
         m4.markdown(f"### {vy}년 {vm}월")
 
-        fc1, fc2, fc3, fc4, fc5, fc6, fc7 = st.columns(7)
+        fc1, fc2, fc3, fc4, fc5, fc6, fc7, fc8 = st.columns(8)
         inc_p = fc1.checkbox("내 일정", value=True, key="mcal_inc_p")
-        inc_f = fc2.checkbox("금융 일정", value=True, key="mcal_inc_f")
+        inc_f = fc2.checkbox("금융", value=True, key="mcal_inc_f")
         inc_mk = fc3.checkbox("보강·결석", value=True, key="mcal_inc_mk")
         inc_tui = fc4.checkbox("💰 원비", value=True, key="mcal_inc_tui")
         inc_vch = fc5.checkbox("🎫 상품권", value=True, key="mcal_inc_vch")
-        hide_vol = fc6.checkbox("변동성 숨김", value=False, key="mcal_hide_vol")
-        last3_only = fc7.checkbox("마감3일만", value=True, key="mcal_last3")
+        inc_sp = fc6.checkbox("💳 소비", value=True, key="mcal_inc_sp")
+        hide_vol = fc7.checkbox("변동성숨김", value=False, key="mcal_hide_vol")
+        last3_only = fc8.checkbox("마감3일만", value=True, key="mcal_last3")
 
         inspect_d: date = st.session_state["cal_inspect_date"]
         grid_html, ev_dates = _render_month_grid_html(
@@ -1951,10 +2803,12 @@ def render():
             tuition_bundle=month_tuition,
             inc_tuition=inc_tui,
             inc_voucher=inc_vch,
+            spend_state=spend_state,
+            inc_spend=inc_sp,
         )
         st.markdown(grid_html, unsafe_allow_html=True)
 
-        st.caption("범례: 🚨 원비 미납 · 💰 원비 예정 · 🎫 상품권 교환 · 🟣 내 일정 · 🟢 리밸런싱 · 🟡 만기 · 🔴 변동성 · 🔵 보강 · 🚫 결석")
+        st.caption("범례: 🚨 원비 미납 · 💰 원비 예정 · 💳 소비 계획 · 🎫 상품권 · 🟣 내 일정 · 🟢 리밸런싱 · 🟡 만기 · 🔴 변동성 · 🔵 보강 · 🚫 결석")
 
         # 하단: 선택한 날짜 상세 보기 & 바로 Y/X 처리
         with st.container(border=True):
@@ -2003,6 +2857,8 @@ def render():
                 ref_today=today_d,
                 include_excluded_tuition=True,
                 inc_voucher=inc_vch,
+                spend_state=spend_state,
+                inc_spend=inc_sp,
             )
             if not insp_evs:
                 st.caption("선택한 날짜에 등록된 일정이 없습니다.")
@@ -2037,6 +2893,10 @@ def render():
                         strike = "~~" if item.get("done") else ""
                         det = f" — *{item['detail']}*" if item.get("detail") else ""
                         st.markdown(f"• {strike}**{item['label']}**{strike}{det}")
+
+    # ==================== TAB 2-2: 💳 월별 소비 계획 (9카드) ====================
+    elif active_cal_tab == "spend":
+        _render_spending_tab(spend_state, today_d)
 
     # ==================== TAB 3: 💰 원비 납부 (시트 양방향 Y/X) ====================
     elif active_cal_tab == "tuition":
@@ -2668,11 +3528,20 @@ def render():
 
         st.divider()
         st.markdown("#### 💾 JSON 백업 / 복원")
-        st.download_button(
+        b_col1, b_col2 = st.columns(2)
+        b_col1.download_button(
             "📥 현재 캘린더 데이터 JSON 다운로드",
             data=json.dumps(state, ensure_ascii=False, indent=2),
             file_name=f"calendar_backup_{_today_str()}.json",
             mime="application/json",
+            use_container_width=True,
+        )
+        b_col2.download_button(
+            "📥 월별 소비 계획(카드) JSON 다운로드",
+            data=json.dumps(spend_state, ensure_ascii=False, indent=2),
+            file_name=f"spending_plan_backup_{_today_str()}.json",
+            mime="application/json",
+            use_container_width=True,
         )
         up_cal = st.file_uploader("📤 기존 캘린더 JSON 파일 불러오기", type=["json"], key="cal_json_up")
         if up_cal is not None:
