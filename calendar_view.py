@@ -45,59 +45,7 @@ DEFAULT_DAILY_TIMETABLE = [
     {"id": "dt-5", "start": "22:30", "end": "23:30", "title": "마감 정리 · 건강/소비 기록", "cat": "루틴", "memo": ""},
 ]
 
-# 원장 전용 앱(admin_app.py)과 양방향 공유하는 5개 학원 필드 (절대 삭제·덮어쓰기 금지)
-ACADEMY_SHARED_KEYS = ("academy", "students", "studentChecks", "absences", "academyPrepMin")
-
-
-def _merge_calendar_preserving_academy(local_state: dict, remote_state) -> dict:
-    """개인 대시보드 저장 시 원장 앱(admin_app.py)이 갱신한 최신 학원 5개 필드 및 미지 원격 필드를 보존."""
-    merged = copy.deepcopy(local_state)
-    if isinstance(remote_state, dict):
-        for k in ACADEMY_SHARED_KEYS:
-            if k in remote_state and remote_state[k] is not None:
-                merged[k] = copy.deepcopy(remote_state[k])
-        for k, v in remote_state.items():
-            if k not in merged and v is not None:
-                merged[k] = copy.deepcopy(v)
-    return merged
-
-
-def _enqueue_calendar_merged_bg_save(local_state: dict):
-    """백그라운드 직렬 워커에서 원격 최신 calendar를 다시 읽어 학원 5개 필드를 보존·병합한 뒤 저장."""
-    url, token = sheet_api._get_creds()
-    bg = sheet_api._get_bg_saver()
-    bg_key = "kv:calendar"
-    snapshot = copy.deepcopy(local_state)
-    sheet_api._cache_set((url, "kv", "calendar"), snapshot)
-
-    with bg["lock"]:
-        bg["seq"] += 1
-        my_seq = bg["seq"]
-        bg["pending"][bg_key] = (snapshot, my_seq)
-
-    def _worker():
-        with bg["lock"]:
-            item = bg["pending"].get(bg_key)
-            if not item or item[1] != my_seq:
-                return  # 이미 더 최신 저장이 예약됨 -> 구버전 스킵
-            pl_state = bg["pending"].pop(bg_key)[0]
-            bg["inflight"] += 1
-        try:
-            remote = sheet_api._raw_get(url, token, "get_kv", {"key": "calendar"}, timeout=20).get("data")
-            merged = _merge_calendar_preserving_academy(pl_state, remote)
-            merged["updatedAt"] = int(time.time() * 1000)
-            sheet_api._raw_post(url, token, {"action": "set_kv", "key": "calendar", "data": merged}, timeout=25)
-            sheet_api._cache_set((url, "kv", "calendar"), merged)
-            with bg["lock"]:
-                bg["last_error"] = ""
-        except Exception as e:
-            with bg["lock"]:
-                bg["last_error"] = str(e)
-        finally:
-            with bg["lock"]:
-                bg["inflight"] = max(0, bg["inflight"] - 1)
-
-    bg["executor"].submit(_worker)
+ACADEMY_SYNC_KEYS = ("academy", "students", "studentChecks", "absences", "academyPrepMin")
 
 def _now_kst() -> datetime:
     return datetime.now(KST)
@@ -130,7 +78,7 @@ def _normalize_state(raw: dict | None) -> dict:
     if isinstance(raw, dict):
         for k, v in raw.items():
             if v is not None:
-                state[k] = v
+                state[k] = copy.deepcopy(v)
     if not isinstance(state.get("personal"), list):
         state["personal"] = []
     if not isinstance(state.get("finance"), list):
@@ -242,31 +190,81 @@ def _load_state(force: bool = False) -> dict:
     return state
 
 
+def _merge_remote_academy_fields(local_state: dict, remote_raw) -> dict:
+    """개인 대시보드 저장 시 원장 전용 앱(admin_app.py)이 갱신한 최신 학원 5개 필드를 보존 병합."""
+    merged = copy.deepcopy(local_state)
+    if isinstance(remote_raw, dict):
+        for k in ACADEMY_SYNC_KEYS:
+            if k in remote_raw and remote_raw[k] is not None:
+                merged[k] = copy.deepcopy(remote_raw[k])
+    return _normalize_state(merged)
+
+
+def _enqueue_cal_bg_save(state_snapshot: dict, preserve_academy: bool = True):
+    """백그라운드 직렬 저장 시에도 원격 최신 학원 5개 필드를 조회·병합한 뒤 안전 저장."""
+    url, token = sheet_api._get_creds()
+    sheet_api._cache_set((url, "kv", "calendar"), state_snapshot)
+    bg = sheet_api._get_bg_saver()
+    bg_key = "kv:calendar"
+    with bg["lock"]:
+        bg["seq"] += 1
+        my_seq = bg["seq"]
+        bg["pending"][bg_key] = ((copy.deepcopy(state_snapshot), bool(preserve_academy)), my_seq)
+
+    def _worker():
+        with bg["lock"]:
+            item = bg["pending"].get(bg_key)
+            if not item or item[1] != my_seq:
+                return
+            snap, keep_acad = bg["pending"].pop(bg_key)[0]
+            bg["inflight"] += 1
+        try:
+            to_save = snap
+            if keep_acad:
+                try:
+                    remote_res = sheet_api._raw_get(url, token, "get_kv", {"key": "calendar"}, timeout=20)
+                    to_save = _merge_remote_academy_fields(snap, remote_res.get("data"))
+                except Exception:
+                    to_save = snap
+            sheet_api._raw_post(url, token, {"action": "set_kv", "key": "calendar", "data": to_save}, timeout=25)
+            sheet_api._cache_set((url, "kv", "calendar"), to_save)
+            with bg["lock"]:
+                bg["last_error"] = ""
+        except Exception as e:
+            with bg["lock"]:
+                bg["last_error"] = str(e)
+        finally:
+            with bg["lock"]:
+                bg["inflight"] = max(0, bg["inflight"] - 1)
+
+    bg["executor"].submit(_worker)
+
+
 def _save_state(
     state: dict,
     msg: str = "구글 시트에 저장되었습니다.",
     background: bool = False,
     preserve_academy: bool = True,
 ) -> bool:
-    """개인 일정 저장 시 원격 최신 calendar의 학원 5개 필드를 보존·병합해 원장 앱(admin_app.py)과 충돌 방지."""
     state["updatedAt"] = int(time.time() * 1000)
     st.session_state["cal_state"] = state
     if sheet_api.is_configured():
         if background:
-            if preserve_academy:
-                _enqueue_calendar_merged_bg_save(state)
-            else:
-                sheet_api.set_kv_async("calendar", state)
+            _enqueue_cal_bg_save(state, preserve_academy=preserve_academy)
             st.toast(f"⚡ {msg}")
             return True
         try:
-            payload = state
+            to_save = copy.deepcopy(state)
             if preserve_academy:
-                remote = sheet_api.get_kv("calendar", force=True)
-                payload = _merge_calendar_preserving_academy(state, remote)
-                payload["updatedAt"] = int(time.time() * 1000)
-            sheet_api.set_kv("calendar", payload)
-            st.session_state["cal_state"] = _normalize_state(payload)
+                try:
+                    remote = sheet_api.get_kv("calendar", force=True)
+                    to_save = _merge_remote_academy_fields(state, remote)
+                    for k in ACADEMY_SYNC_KEYS:
+                        state[k] = copy.deepcopy(to_save[k])
+                    st.session_state["cal_state"] = state
+                except Exception:
+                    pass
+            sheet_api.set_kv("calendar", to_save)
             st.toast(f"☁️ {msg}")
             return True
         except Exception as e:
@@ -275,7 +273,6 @@ def _save_state(
     else:
         st.toast("로컬 세션에 저장되었습니다. (Secrets 미설정)")
         return True
-
 
 # ==================== 학원비 납부내역(YYYY) 시트 연동 ====================
 def _load_tuition(year: int, force: bool = False) -> dict:
@@ -816,7 +813,7 @@ def _get_events_on_date(
                     "kind": f"fin_{cat}",
                     "label": f"{emoji} {ev.get('title', '')}",
                     "detail": f"{FIN_CATS.get(cat, '금융')} · {ev.get('memo', '')}".strip(" ·"),
-                    "done": False,
+                    "done": bool(ev.get("done", False)),
                     "ev": ev,
                 })
 
@@ -1021,6 +1018,7 @@ def _min_to_hhmm(total_min: int) -> str:
     return f"{h:02d}:{m:02d}"
 
 
+
 def _build_merged_daily_timeline(
     state: dict,
     sel_d: date,
@@ -1169,8 +1167,9 @@ def _render_daily_timetable_card(
 
     with st.container(border=True):
         th1, th2, th3 = st.columns([4.6, 1.3, 1.3])
+        top_badge = ""
         th1.markdown(
-            f"**🗓️ 매일 시간표 ({DAY_KO[sel_d.weekday()]}요일 · 루틴 {done_cnt}/{tot_cnt} 완료)**"
+            f"**🗓️ 매일 시간표 ({DAY_KO[sel_d.weekday()]}요일 · 루틴 {done_cnt}/{tot_cnt} 완료)**{top_badge}"
         )
 
         # 빠른 추가 팝오버
@@ -1286,6 +1285,53 @@ def _render_daily_timetable_card(
         st.caption("💡 매일 시간표 전체 수정·삭제는 **[⚙️ 시간표·데이터 관리]** 탭에서 표로 한 번에 편집할 수 있습니다.")
 
 
+# ==================== 완료 항목 일괄 삭제 헬퍼 ====================
+def _purge_completed_dday(state: dict) -> int:
+    """완료된 일회성·기간 D-Day만 삭제 (매월 반복 일정은 자동 보호)."""
+    orig = state.get("personal") or []
+    kept = [
+        ev for ev in orig
+        if ev.get("type", "single") == "monthly" or not bool(ev.get("done", False))
+    ]
+    removed = len(orig) - len(kept)
+    state["personal"] = kept
+    return removed
+
+
+def _purge_completed_vouchers(state: dict, target_ym: str | None = None) -> int:
+    """교환완료·취소 상태의 상품권 일정을 일괄 삭제 (target_ym 지정 시 해당 월만)."""
+    orig = state.get("vouchers") or []
+    kept = []
+    for v in orig:
+        is_done = v.get("status") in ("교환완료", "취소")
+        v_ym = str(v.get("month") or str(v.get("date", ""))[:7]).strip()
+        if is_done and (target_ym is None or v_ym == target_ym):
+            continue
+        kept.append(v)
+    removed = len(orig) - len(kept)
+    state["vouchers"] = kept
+    return removed
+
+
+def _purge_completed_finance(state: dict, today_d: date, mode: str = "both") -> int:
+    """금융 일정 일괄 삭제: mode='done'(완료체크만) | 'past'(지난일정만) | 'both'(완료+지난일정)."""
+    orig = state.get("finance") or []
+    today_s = today_d.isoformat()
+    kept = []
+    for ev in orig:
+        is_done = bool(ev.get("done", False))
+        d_s = str(ev.get("date") or "")
+        is_past = bool(d_s and d_s < today_s)
+        drop = (
+            (mode == "done" and is_done)
+            or (mode == "past" and is_past)
+            or (mode == "both" and (is_done or is_past))
+        )
+        if not drop:
+            kept.append(ev)
+    removed = len(orig) - len(kept)
+    state["finance"] = kept
+    return removed
 
 def render():
     now = _now_kst()
@@ -1313,7 +1359,7 @@ def render():
 
     h1, h2 = st.columns([6, 1.5])
     with h1:
-        st.subheader("📅 나의 D-Day & 학원·금융 캘린더")
+        st.subheader("📅 나의 D-Day · 학원 · 금융 캘린더")
     with h2:
         if st.button("🔄 시트 새로고침", key="cal_refresh", use_container_width=True):
             st.session_state["cal_tuition_cache"] = {}
@@ -1326,24 +1372,24 @@ def render():
             "최신 `apps_script_code.txt`를 구글 Apps Script에 붙여넣고 **[배포 → 배포 관리 → 새 버전으로 배포]**를 완료한 뒤 **[🔄 시트 새로고침]**을 눌러 주세요."
         )
 
-    tuition_tab_lbl = f"💰 원비 납부 (미납 {len(overdue_list)}건)" if overdue_list else "💰 원비 납부"
     v_pending_all = [
         v for v in state.get("vouchers", [])
         if v.get("status") not in ("교환완료", "취소")
     ]
-    voucher_tab_lbl = f"🎫 상품권 교환 ({len(v_pending_all)}건)" if v_pending_all else "🎫 상품권 교환"
 
+    # ★ 고정 라벨 사용: 항목 삭제/완료로 건수가 바뀌어도 st.radio 위젯 ID가 변하지 않아 '⏰ 오늘'로 튕기지 않음
     cal_tab_labels = {
         "today": "⏰ 오늘",
         "month": "📆 월간 달력",
-        "tuition": tuition_tab_lbl,
-        "voucher": voucher_tab_lbl,
-        "dday": f"⏳ D-Day ({len(state['personal'])})",
-        "fin": f"📈 금융 ({len(state['finance'])})",
+        "tuition": "💰 원비 납부",
+        "voucher": "🎫 상품권 교환",
+        "dday": "⏳ D-Day",
+        "fin": "📈 금융",
         "cfg": "⚙️ 시간표·데이터 관리",
     }
     if st.session_state.get("cal_active_tab") not in cal_tab_labels:
         st.session_state["cal_active_tab"] = "today"
+
     active_cal_tab = st.radio(
         "캘린더 탭",
         list(cal_tab_labels.keys()),
@@ -1352,6 +1398,18 @@ def render():
         label_visibility="collapsed",
         key="cal_active_tab",
     )
+
+    fin_upcoming_cnt = sum(
+        1 for ev in state.get("finance", [])
+        if str(ev.get("date") or "") >= today_d.isoformat() and not ev.get("done")
+    )
+    status_bits = [
+        f"🚨 원비 미납 **{len(overdue_list)}건**" if overdue_list else "💰 원비 미납 0건",
+        f"🎫 상품권 예정 **{len(v_pending_all)}건**",
+        f"⏳ D-Day **{len(state.get('personal', []))}건**",
+        f"📈 금융 예정 **{fin_upcoming_cnt}건**",
+    ]
+    st.caption(" &nbsp;·&nbsp; ".join(status_bits))
 
     # ==================== TAB 1: 오늘 ====================
     if active_cal_tab == "today":
@@ -1371,7 +1429,7 @@ def render():
 
         acad_blocks = state.get("academy", {}).get(js_dow, [])
 
-        # ★ 1순위 (맨 위): 매일 시간표 (학원 수업·보강은 읽기 전용으로 자동 연동)
+        # 매일 시간표 (학원 수업·보강은 원장 앱 연동 데이터 읽기 전용 표시)
         _render_daily_timetable_card(state, sel_d, sel_str, js_dow, today_d, now, wver, is_top=True)
 
         # 🚨 학원비 미납 즉시 알림 & 원클릭 Y/X 처리 카드
@@ -1563,7 +1621,8 @@ def render():
                                 st.rerun()
                         else:
                             cat_lbl = FIN_CATS.get(ev.get("category", ""), "📈 금융")
-                            st.write(f"{cat_lbl} **{ev.get('title', '')}**")
+                            f_strike = "~~" if ev.get("done") else ""
+                            st.write(f"{cat_lbl} {f_strike}**{ev.get('title', '')}**{f_strike}")
 
 
     # ==================== TAB 2: 월간 달력 ====================
@@ -1787,7 +1846,7 @@ def render():
         ym_opts = sorted(ym_set)
         def_idx = ym_opts.index(def_ym) if def_ym in ym_opts else 0
 
-        vf1, vf2, vf3 = st.columns([1.8, 2.7, 1.8])
+        vf1, vf2, vf3, vf4 = st.columns([1.6, 2.2, 1.5, 1.6])
         sel_v_ym = vf1.selectbox("교환 월 선택", ym_opts, index=def_idx, key="vch_sel_ym")
         v_filter = vf2.radio("상태 필터", ["미완료만", "전체", "교환완료"], horizontal=True, index=0, key="vch_filter")
         with vf3:
@@ -1827,6 +1886,33 @@ def render():
                     st.rerun()
                 else:
                     st.toast(f"{next_m_str}에 이미 모두 등록되어 있거나 복사할 내역이 없습니다.")
+
+        v_done_month_cnt = sum(
+            1 for v in vouchers
+            if (v.get("month") or str(v.get("date", ""))[:7]) == sel_v_ym and v.get("status") in ("교환완료", "취소")
+        )
+        v_done_all_cnt = sum(1 for v in vouchers if v.get("status") in ("교환완료", "취소"))
+        with vf4:
+            st.write("")
+            with st.popover(f"🧹 완료 삭제 ({v_done_all_cnt}건)", disabled=(v_done_all_cnt == 0), use_container_width=True):
+                st.caption("교환완료·취소 상태의 상품권 내역을 한 번에 정리합니다.")
+                if v_done_month_cnt > 0 and st.button(
+                    f"🗑️ {sel_v_ym} 완료만 삭제 ({v_done_month_cnt}건)",
+                    key="vch_purge_month_btn",
+                    use_container_width=True,
+                ):
+                    cnt_rm = _purge_completed_vouchers(state, target_ym=sel_v_ym)
+                    _save_state(state, f"{sel_v_ym} 완료·취소 상품권 {cnt_rm}건을 삭제했습니다.")
+                    st.rerun()
+                if st.button(
+                    f"🗑️ 전체 월 완료 삭제 ({v_done_all_cnt}건)",
+                    key="vch_purge_all_btn",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    cnt_rm = _purge_completed_vouchers(state, target_ym=None)
+                    _save_state(state, f"전체 완료·취소 상품권 {cnt_rm}건을 삭제했습니다.")
+                    st.rerun()
 
         month_v = [
             v for v in vouchers
@@ -2015,6 +2101,34 @@ def render():
                         _save_state(state, "새 D-Day 일정을 추가했습니다.")
                         st.rerun()
 
+        done_once_dday_cnt = sum(
+            1 for ev in state.get("personal", [])
+            if ev.get("type", "single") != "monthly" and bool(ev.get("done", False))
+        )
+        monthly_dday_cnt = sum(1 for ev in state.get("personal", []) if ev.get("type") == "monthly")
+
+        dp1, dp2 = st.columns([4.6, 1.8])
+        dp1.caption(
+            f"전체 **{len(state.get('personal', []))}건** · 완료(삭제 가능) **{done_once_dday_cnt}건** · "
+            f"매월 반복 **{monthly_dday_cnt}건** *(일괄 삭제 시 매월 반복 일정은 자동 보호됩니다)*"
+        )
+        with dp2:
+            with st.popover(
+                f"🧹 완료 전체 삭제 ({done_once_dday_cnt}건)",
+                disabled=(done_once_dday_cnt == 0),
+                use_container_width=True,
+            ):
+                st.caption("완료 체크된 일회성·기간 D-Day 일정만 일괄 삭제합니다. (매월 반복 일정은 유지)")
+                if st.button(
+                    f"🗑️ 완료 일정 {done_once_dday_cnt}건 삭제",
+                    key="dday_purge_done_btn",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    cnt_rm = _purge_completed_dday(state)
+                    _save_state(state, f"완료된 D-Day 일정 {cnt_rm}건을 삭제했습니다.")
+                    st.rerun()
+
         if not state["personal"]:
             st.info("등록된 D-Day 일정이 없습니다.")
         else:
@@ -2071,7 +2185,53 @@ def render():
                         _save_state(state, "새 금융 일정을 추가했습니다.")
                         st.rerun()
 
-        show_past = st.checkbox("지난 금융 일정 포함", value=False, key="fin_show_past")
+        today_iso_f = today_d.isoformat()
+        done_fin_cnt = sum(1 for ev in state.get("finance", []) if bool(ev.get("done", False)))
+        past_fin_cnt = sum(1 for ev in state.get("finance", []) if str(ev.get("date") or "") and str(ev.get("date")) < today_iso_f)
+        cleanable_fin_cnt = sum(
+            1 for ev in state.get("finance", [])
+            if bool(ev.get("done", False)) or (str(ev.get("date") or "") and str(ev.get("date")) < today_iso_f)
+        )
+
+        ff1, ff2 = st.columns([4.4, 2.0])
+        show_past = ff1.checkbox(
+            f"지난 금융 일정 포함 (전체 {len(state.get('finance', []))}건 · 완료 {done_fin_cnt}건 · 지난 일정 {past_fin_cnt}건)",
+            value=False,
+            key="fin_show_past",
+        )
+        with ff2:
+            with st.popover(
+                f"🧹 완료·지난 일정 삭제 ({cleanable_fin_cnt}건)",
+                disabled=(cleanable_fin_cnt == 0),
+                use_container_width=True,
+            ):
+                st.caption("완료 체크되었거나 날짜가 지난 금융 일정을 일괄 삭제합니다.")
+                if done_fin_cnt > 0 and st.button(
+                    f"🗑️ 완료 체크된 일정만 삭제 ({done_fin_cnt}건)",
+                    key="fin_purge_done_btn",
+                    use_container_width=True,
+                ):
+                    cnt_rm = _purge_completed_finance(state, today_d, mode="done")
+                    _save_state(state, f"완료된 금융 일정 {cnt_rm}건을 삭제했습니다.")
+                    st.rerun()
+                if past_fin_cnt > 0 and st.button(
+                    f"🗑️ 지난 일정 전체 삭제 ({past_fin_cnt}건)",
+                    key="fin_purge_past_btn",
+                    use_container_width=True,
+                ):
+                    cnt_rm = _purge_completed_finance(state, today_d, mode="past")
+                    _save_state(state, f"지난 금융 일정 {cnt_rm}건을 삭제했습니다.")
+                    st.rerun()
+                if st.button(
+                    f"🗑️ 완료 + 지난 일정 모두 삭제 ({cleanable_fin_cnt}건)",
+                    key="fin_purge_both_btn",
+                    type="primary",
+                    use_container_width=True,
+                ):
+                    cnt_rm = _purge_completed_finance(state, today_d, mode="both")
+                    _save_state(state, f"완료·지난 금융 일정 {cnt_rm}건을 삭제했습니다.")
+                    st.rerun()
+
         fin_rows = []
         for ev in state["finance"]:
             try:
@@ -2080,30 +2240,36 @@ def render():
                 diff = 0
             if show_past or diff >= 0:
                 fin_rows.append((diff, ev))
-        fin_rows.sort(key=lambda x: x[0])
+        fin_rows.sort(key=lambda x: (bool(x[1].get("done", False)), x[0]))
 
         if not fin_rows:
             st.info("표시할 금융 일정이 없습니다.")
         else:
             for idx_f, (diff, ev) in enumerate(fin_rows):
+                is_fin_done = bool(ev.get("done", False))
                 with st.container(border=True):
-                    c1, c2 = st.columns([6.5, 1])
+                    c1, c2, c3 = st.columns([5.3, 1.4, 1.0])
                     cat_lbl = FIN_CATS.get(ev.get("category", ""), "📈 금융")
-                    c1.markdown(f"{cat_lbl} **{ev.get('title', '')}** &nbsp; `{ev.get('date', '')}` (`{_fmt_dday(diff)}`)")
+                    strike = "~~" if is_fin_done else ""
+                    c1.markdown(f"{cat_lbl} {strike}**{ev.get('title', '')}**{strike} &nbsp; `{ev.get('date', '')}` (`{_fmt_dday(diff)}`)")
                     if ev.get("memo"):
                         c1.caption(ev["memo"])
                     ev_id = ev.get("id", idx_f)
-                    if c2.button("삭제", key=f"del_f_{ev_id}_{idx_f}", use_container_width=True):
+                    if c2.button("완료 해제" if is_fin_done else "완료 체크", key=f"done_f_{ev_id}_{idx_f}", use_container_width=True):
+                        ev["done"] = not is_fin_done
+                        _save_state(state, "금융 일정 완료 상태를 변경했습니다.")
+                        st.rerun()
+                    if c3.button("삭제", key=f"del_f_{ev_id}_{idx_f}", use_container_width=True):
                         state["finance"] = [x for x in state["finance"] if x is not ev]
                         _save_state(state, "금융 일정을 삭제했습니다.")
                         st.rerun()
 
-    # ==================== TAB 6: 설정 (시간표 · 백업/복원) ====================
+    # ==================== TAB 6: 설정 (매일 시간표 · 백업/복원) ====================
     elif active_cal_tab == "cfg":
         st.markdown("#### 🗓️ 매일 시간표 관리")
         st.caption(
-            "이 매일 시간표가 `[⏰ 오늘]` 탭 맨 위에 표시됩니다. "
-            "(학원 출근 준비·수업 시간·보강 일정·제미나이 초기화 시각은 자동으로 합쳐져 보입니다.)"
+            "`[⏰ 오늘]` 탭 맨 위에 표시되는 개인 매일 시간표입니다. "
+            "(학원 수업 시간·보강 일정·제미나이 초기화 시각은 자동으로 합쳐져 읽기 전용으로 표시됩니다.)"
         )
 
         dt_rows = state.get("dailyTimetable") or []
@@ -2168,10 +2334,9 @@ def render():
             _save_state(state, "기본 매일 시간표를 복원했습니다.")
             st.rerun()
 
-        st.divider()
         st.info(
-            "🏫 **학원 출석 · 결석/보강 · 학생 시간표 · 학원 수업 시간**은 별도 원장 전용 앱(`admin_app.py`)으로 이관되었습니다. "
-            "이 대시보드에서는 학원 일정을 **읽기 전용**으로 자동 연동하며, 개인 일정 저장 시 원장 앱의 최신 학원 데이터를 안전하게 보존합니다."
+            "🏫 **학원 수업 시간 · 학생 시간표 · 출석 · 결석/보강**은 별도 원장 전용 앱(`admin_app.py`)에서 관리하며, "
+            "이 대시보드의 `[⏰ 오늘]` 매일 시간표와 `[📆 월간 달력]`에 읽기 전용으로 자동 반영됩니다."
         )
 
         st.divider()
@@ -2182,16 +2347,24 @@ def render():
             file_name=f"calendar_backup_{_today_str()}.json",
             mime="application/json",
         )
-        st.caption("※ 복원 시 원장 앱과 공유하는 학원 5개 필드(`academy`, `students`, `studentChecks`, `absences`, `academyPrepMin`)는 시트의 최신 원격 데이터를 자동 보존합니다.")
         up_cal = st.file_uploader("📤 기존 캘린더 JSON 파일 불러오기", type=["json"], key="cal_json_up")
         if up_cal is not None:
+            keep_acad_on_restore = st.checkbox(
+                "복원 시 현재 시트의 학원 데이터(시간표·출석·결석/보강) 보호 (권장)",
+                value=True,
+                key="cal_restore_keep_acad",
+            )
             if st.button("시트에 덮어쓰기 복원", key="cal_restore_btn"):
                 try:
                     loaded = json.load(up_cal)
                     if isinstance(loaded, dict):
                         norm = _normalize_state(loaded)
                         _bump_widget_ver()
-                        _save_state(norm, "JSON 백업 데이터를 복원하여 시트에 저장했습니다. (원장 앱 학원 데이터 보존)")
+                        _save_state(
+                            norm,
+                            "JSON 백업 데이터를 복원하여 시트에 저장했습니다.",
+                            preserve_academy=keep_acad_on_restore,
+                        )
                         st.rerun()
                 except Exception as e:
                     st.error(f"JSON 복원 실패: {e}")
