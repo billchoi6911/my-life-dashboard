@@ -37,10 +37,9 @@ if not st.session_state["authenticated"]:
                 st.error("비밀번호가 일치하지 않습니다.")
     st.stop()
 
-# 2. 상단 가로 메뉴 바 (캘린더 · 건강 · 시가샵 관리 · 입금 자동화 · 자산)
+# 2. 상단 가로 메뉴 바 (캘린더 · 시가샵 관리 · 입금 자동화 · 자산)
 MENU_ITEMS = [
     "📅 캘린더",
-    "🏥 건강",
     "🚬 시가샵 관리",
     "📥 입금 자동화",
     "📊 자산 (종합 성과)",
@@ -49,6 +48,8 @@ MENU_ITEMS = [
 pending_nav = st.session_state.pop("pending_nav_target", None)
 if pending_nav in MENU_ITEMS:
     st.session_state["main_nav_radio"] = pending_nav
+elif st.session_state.get("main_nav_radio") not in MENU_ITEMS:
+    st.session_state["main_nav_radio"] = MENU_ITEMS[0]
 
 col_nav, col_status, col_out = st.columns([6.0, 1.5, 1.0])
 
@@ -94,9 +95,6 @@ st.divider()
 if selected == "📅 캘린더":
     import calendar_view
     calendar_view.render()
-elif selected == "🏥 건강":
-    import health_view
-    health_view.render()
 elif selected == "🚬 시가샵 관리":
     import cigar_view
     cigar_view.render()

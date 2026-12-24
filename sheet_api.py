@@ -243,13 +243,6 @@ def set_kv_async(key: str, data):
     _enqueue_bg_post(f"kv:{k_str}", url, token, {"action": "set_kv", "key": k_str, "data": data})
 
 
-def set_health_async(data: dict, daily_rows: list):
-    """건강 기록 캐시를 즉시 갱신하고 시트 저장은 백그라운드에서 직렬 처리."""
-    url, token = _get_creds()
-    _cache_set((url, "kv", "health"), data)
-    _enqueue_bg_post("health", url, token, {"action": "set_health", "data": data, "dailyRows": daily_rows})
-
-
 # ==============================================================================
 # 병렬 일괄 조회 (시가샵 · 자산 · 캘린더 진입 시 직렬 5~6회 -> 동시 1회 시간)
 # ==============================================================================
@@ -341,13 +334,6 @@ def set_kv(key: str, data) -> dict:
     _cache_set((url, "kv", k_str), data)
     if k_str in ("deposit_config", "deposit_queue", "book_requests"):
         _cache_delete_prefix("deposit_bundle")
-    return res
-
-
-def set_health(data: dict, daily_rows: list) -> dict:
-    url, token = _get_creds()
-    res = _raw_post(url, token, {"action": "set_health", "data": data, "dailyRows": daily_rows}, timeout=25)
-    _cache_set((url, "kv", "health"), data)
     return res
 
 
