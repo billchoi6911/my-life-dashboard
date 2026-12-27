@@ -1145,6 +1145,34 @@ def _save_aliases(aliases: dict[str, str]):
             pass
 
 
+def _load_cigar_orders(force: bool = False) -> list[dict]:
+    if "cigar_orders" in st.session_state and not force:
+        return st.session_state["cigar_orders"]
+    orders = []
+    if sheet_api.is_configured():
+        try:
+            raw = sheet_api.get_kv("cigar_orders", force=force)
+            if isinstance(raw, list):
+                orders = [x for x in raw if isinstance(x, dict)]
+        except Exception:
+            pass
+    st.session_state["cigar_orders"] = orders
+    return orders
+
+
+def _save_cigar_orders(orders: list[dict], msg: str | None = None):
+    st.session_state["cigar_orders"] = orders
+    if sheet_api.is_configured():
+        try:
+            sheet_api.set_kv("cigar_orders", orders)
+            if msg:
+                st.toast(f"☁️ {msg}")
+        except Exception as e:
+            st.error(f"시가 품목 예약 저장 실패: {e}")
+    elif msg:
+        st.toast(msg)
+
+
 def _load_customers(force: bool = False) -> dict:
     if "cigar_customers" in st.session_state and not force:
         return st.session_state["cigar_customers"]
@@ -1562,9 +1590,15 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
         except Exception:
             default_sale_d = today_d
         pf_lines = []
-        if prefill.get("sender"):
-            pf_lines.append(str(prefill["sender"]).strip())
-        pf_lines.append("")
+        sender_s = str(prefill.get("sender") or "").strip()
+        phone_s = str(prefill.get("phone") or "").strip()
+        if sender_s:
+            pf_lines.append(f"{sender_s} {phone_s}".strip() if phone_s else sender_s)
+        reserved_items_txt = str(prefill.get("itemsText") or "").strip()
+        if reserved_items_txt:
+            pf_lines.append(reserved_items_txt)
+        else:
+            pf_lines.append("")
         if _safe_int(prefill.get("amount", 0)) > 0:
             pf_lines.append(f"총 {_safe_int(prefill['amount']):,}원")
         default_raw_txt = "\n".join(pf_lines)
@@ -1573,14 +1607,96 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
     with st.container(border=True):
         if isinstance(prefill, dict):
             pf_c1, pf_c2 = st.columns([5.2, 1.3])
-            pf_c1.success(
-                f"📥 **입금 자동화 연동 중:** {prefill.get('bank', '')} · **{prefill.get('sender', '미상')}** · "
-                f"`₩{_safe_int(prefill.get('amount', 0)):,}` ({prefill.get('date', '')}) — 가운데 빈 줄에 팔린 품목만 적어 주세요."
-            )
+            has_items_pf = bool(str(prefill.get("itemsText") or "").strip())
+            pf_amt_v = _safe_int(prefill.get("amount", 0))
+            if prefill.get("depositId") and has_items_pf:
+                pf_c1.success(
+                    f"📥 **입금 자동화 + 🚬 품목 예약 자동 채움 완료!** — {prefill.get('bank', '')} · **{prefill.get('sender', '미상')}** · "
+                    f"`₩{pf_amt_v:,}` ({prefill.get('date', '')}) · 바로 아래 **[🔍 인식 결과 확인]**을 눌러 주세요."
+                )
+            elif prefill.get("depositId"):
+                pf_c1.success(
+                    f"📥 **입금 자동화 연동 중:** {prefill.get('bank', '')} · **{prefill.get('sender', '미상')}** · "
+                    f"`₩{pf_amt_v:,}` ({prefill.get('date', '')}) — 가운데 빈 줄에 팔린 품목만 적어 주세요."
+                )
+            else:
+                amt_note_pf = f"₩{pf_amt_v:,}" if pf_amt_v > 0 else "금액 자동 합산"
+                pf_c1.info(
+                    f"🚬 **시가 품목 예약 불러옴:** **{prefill.get('sender', '손님 미상')}** "
+                    f"({amt_note_pf}) — 바로 **[🔍 인식 결과 확인]**을 눌러 주세요."
+                )
             if pf_c2.button("연동 해제", key="pos_clear_prefill", use_container_width=True):
                 st.session_state.pop("pos_prefill_deposit", None)
                 st.session_state["pos_draft_ver"] = dver + 1
                 st.rerun()
+
+        all_orders_sales = _load_cigar_orders()
+        waiting_orders_sales = [o for o in all_orders_sales if o.get("status") == "waiting"]
+        if not isinstance(prefill, dict):
+            with st.expander(f"📋 시가 품목 예약함 (대기 {len(waiting_orders_sales)}건 · 퀵타일 연동)", expanded=bool(waiting_orders_sales)):
+                st.caption(
+                    "카톡·문자 판매 내역을 복사해 갤럭시 **상단바 퀵타일**을 누르면 이곳에 자동 예약되며, "
+                    "신한은행 입금 알림이 오면 손님·금액으로 자동 연결되어 매출창에 품목까지 미리 채워집니다."
+                )
+                if not waiting_orders_sales:
+                    st.info("입금 대기 중인 시가 품목 예약이 없습니다.")
+                else:
+                    for idx_wo, wo in enumerate(waiting_orders_sales[:15]):
+                        oid_w = str(wo.get("id") or f"wo_{idx_wo}")
+                        woc1, woc2, woc3 = st.columns([4.4, 1.3, 0.8])
+                        wo_amt = _safe_int(wo.get("amount", 0))
+                        wo_amt_s = f" · `₩{wo_amt:,}`" if wo_amt > 0 else ""
+                        wo_ph_s = f" ({_fmt_phone(wo.get('phone', ''))})" if wo.get("phone") else ""
+                        wo_prev = str(wo.get("itemsText") or wo.get("rawText") or "").replace("\n", " / ")[:65]
+                        woc1.markdown(
+                            f"🚬 **{wo.get('customerName') or wo.get('contact') or '손님 미지정'}**{wo_ph_s}{wo_amt_s}  \n"
+                            f"<small>🕒 {wo.get('createdAt', '')} · {wo_prev}</small>",
+                            unsafe_allow_html=True,
+                        )
+                        if woc2.button("📥 불러오기", type="primary", key=f"pos_load_ord_{oid_w}", use_container_width=True):
+                            st.session_state["pos_prefill_deposit"] = {
+                                "depositId": "",
+                                "date": today_d.isoformat(),
+                                "bank": "",
+                                "sender": str(wo.get("customerName") or wo.get("contact") or "").strip(),
+                                "phone": str(wo.get("phone") or "").strip(),
+                                "amount": wo_amt,
+                                "cigarOrderId": oid_w,
+                                "itemsText": str(wo.get("itemsText") or wo.get("rawText") or "").strip(),
+                            }
+                            st.session_state["pos_draft_ver"] = dver + 1
+                            st.session_state.pop("pos_draft", None)
+                            st.rerun()
+                        if woc3.button("🗑️", key=f"pos_del_ord_{oid_w}", help="예약 삭제", use_container_width=True):
+                            new_ords = [x for x in all_orders_sales if x is not wo]
+                            _save_cigar_orders(new_ords, "시가 품목 예약을 삭제했습니다.")
+                            st.rerun()
+
+                with st.popover("➕ 품목 예약 수동 붙여넣기", use_container_width=False):
+                    with st.form(f"pos_manual_ord_form_{dver}", clear_on_submit=True):
+                        mo_c = st.text_input("손님 성함 (생략 시 본문 자동 탐색)", placeholder="예: 홍길동")
+                        mo_a = st.number_input("예정 금액 (0이면 본문 자동 추출)", min_value=0, max_value=50000000, value=0, step=5000)
+                        mo_t = st.text_area("품목·대화 원문", height=80, placeholder="홍길동\n쿠사노 M1, P1 2개씩\n총 85,000원")
+                        if st.form_submit_button("📌 예약 등록", type="primary", use_container_width=True):
+                            if not mo_t.strip():
+                                st.error("품목 내용을 입력해 주세요.")
+                            else:
+                                try:
+                                    res_o = sheet_api.ingest_cigar_order(
+                                        contact=mo_c.strip(),
+                                        text=mo_t.strip(),
+                                        customer_name=mo_c.strip(),
+                                        amount=int(mo_a),
+                                        dry_run=False,
+                                    )
+                                    if res_o.get("ignored"):
+                                        st.warning(f"등록되지 않음: {res_o.get('reason')}")
+                                    else:
+                                        st.session_state.pop("cigar_orders", None)
+                                        st.toast(f"☁️ {res_o.get('notifyTitle', '예약 완료')}: {res_o.get('notifyBody', '')}")
+                                        st.rerun()
+                                except Exception as e:
+                                    st.error(f"예약 등록 실패: {e}")
 
         st.markdown("#### ✍️ 텍스트 간편 매출 입력")
         st.caption(
@@ -2053,13 +2169,17 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
                 else:
                     summary_note = f"{draft['saleDate']} | {items_summary}"
                     try:
+                        linked_order_id = str((prefill or {}).get("cigarOrderId") or "").strip()
                         res = sheet_api.record_cigar_sale(
                             sale_date=draft["saleDate"],
                             total_amount=int(final_amount),
                             items=[{"brand": x["brand"], "name": x["name"], "qty": x["qty"]} for x in resolved_items],
                             customer=customer_payload,
                             summary_note=summary_note,
+                            cigar_order_id=linked_order_id,
                         )
+                        if linked_order_id:
+                            st.session_state.pop("cigar_orders", None)
                         # 학습할 별칭 저장
                         if aliases_to_learn:
                             new_aliases = dict(aliases)
@@ -2139,6 +2259,7 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
                     _save_aliases(new_al)
                     st.toast(f"별칭 '{al_k}' 삭제 완료")
                     st.rerun()
+
 
 
 # ==============================================================================
@@ -2279,6 +2400,7 @@ def _ensure_cigar_loaded(force: bool = False):
         "exc": force or ("cigar_aging_excluded" not in st.session_state),
         "cust": force or ("cigar_customers" not in st.session_state),
         "al": force or ("cigar_aliases" not in st.session_state),
+        "ord": force or ("cigar_orders" not in st.session_state),
     }
     if not any(need.values()) or not sheet_api.is_configured():
         return
@@ -2294,6 +2416,8 @@ def _ensure_cigar_loaded(force: bool = False):
         specs["cust"] = ("cigar_customers", None)
     if need["al"]:
         specs["al"] = ("kv", "cigar_aliases")
+    if need["ord"]:
+        specs["ord"] = ("kv", "cigar_orders")
 
     res_map = sheet_api.fetch_parallel(specs, force=force)
 
@@ -2356,6 +2480,11 @@ def _ensure_cigar_loaded(force: bool = False):
             aliases = {str(k).strip().lower(): str(v).strip() for k, v in r_al["data"].items() if k and v}
         st.session_state["cigar_aliases"] = aliases
 
+    if need["ord"]:
+        r_ord = res_map.get("ord") or {}
+        d_ord = r_ord.get("data") if r_ord.get("ok") else []
+        st.session_state["cigar_orders"] = [x for x in d_ord if isinstance(x, dict)] if isinstance(d_ord, list) else []
+
 
 def render():
     today_d = _today_kst()
@@ -2404,24 +2533,29 @@ def render():
             st.rerun()
 
     cust_cnt = len(cust_bundle.get("customers", []))
-    cust_tab_lbl = f"👥 고객관리 ({cust_cnt}명)" if cust_bundle.get("live") else "👥 고객관리"
+    wait_ord_cnt = sum(1 for o in _load_cigar_orders() if o.get("status") == "waiting")
 
     active_prefill = st.session_state.get("pos_prefill_deposit")
     if isinstance(active_prefill, dict):
-        st.info(
-            f"📥 **입금 자동화에서 불러온 건 대기 중:** "
-            f"**{active_prefill.get('sender', '미상')}** · `₩{_safe_int(active_prefill.get('amount', 0)):,}` "
-            f"({active_prefill.get('date', '')}) — 아래 **[💵 매출관리]** 탭에서 팔린 품목만 추가해 반영하세요!"
-        )
-
-    if isinstance(active_prefill, dict):
+        has_pf_items = bool(str(active_prefill.get("itemsText") or "").strip())
+        if active_prefill.get("depositId"):
+            st.info(
+                f"📥 **입금 자동화에서 불러온 건 대기 중:** "
+                f"**{active_prefill.get('sender', '미상')}** · `₩{_safe_int(active_prefill.get('amount', 0)):,}` "
+                f"({active_prefill.get('date', '')}) — "
+                + ("예약 품목까지 자동 입력되었습니다! 아래 **[💵 매출관리]**에서 인식 확인만 눌러주세요." if has_pf_items else "아래 **[💵 매출관리]** 탭에서 팔린 품목만 추가해 반영하세요!")
+            )
         st.session_state["cigar_active_tab"] = "sales"
 
+    # ★ 고정 라벨 사용 (건수 변동 시 탭 튕김 방지)
     cg_tab_labels = {
         "inv": "📦 재고관리",
         "sales": "💵 매출관리",
-        "cust": cust_tab_lbl,
+        "cust": "👥 고객관리",
     }
+    if st.session_state.get("cigar_active_tab") not in cg_tab_labels:
+        st.session_state["cigar_active_tab"] = "inv"
+
     active_cg_tab = st.radio(
         "시가샵 탭",
         list(cg_tab_labels.keys()),
@@ -2430,6 +2564,14 @@ def render():
         label_visibility="collapsed",
         key="cigar_active_tab",
     )
+
+    phys_kinds = sum(1 for x in items if not x.get("isIncoming") and _safe_int(x.get("qty", 0)) > 0)
+    cg_status_bits = [
+        f"📦 실물 재고 **{phys_kinds}종**",
+        f"📋 시가 품목예약 **{wait_ord_cnt}건**",
+        f"👥 등록 손님 **{cust_cnt}명**" if cust_bundle.get("live") else "👥 고객관리",
+    ]
+    st.caption(" &nbsp;·&nbsp; ".join(cg_status_bits))
 
     if active_cg_tab == "inv":
         _render_inventory_tab(items, th, exc_cfg, today_d, has_meta_cols)

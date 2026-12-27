@@ -434,29 +434,6 @@ def record_cigar_sale(
     return res
 
 
-def record_cigar_purchase(
-    purchase_date: str,
-    amount_krw: int,
-    vendor: str,
-    note: str = "",
-    purchase_id: str = "",
-) -> dict:
-    """해외 시가 직구 매입 내역을 '시가샵' 시트 '매입' 탭에 1행 추가하고 대기함 항목을 완료 처리."""
-    url, token = _get_creds()
-    payload = {
-        "action": "record_cigar_purchase",
-        "purchaseDate": str(purchase_date or "").strip(),
-        "amountKrw": int(amount_krw or 0),
-        "vendor": str(vendor or "").strip(),
-        "note": str(note or "").strip(),
-    }
-    if purchase_id:
-        payload["purchaseId"] = str(purchase_id).strip()
-    res = _raw_post(url, token, payload, timeout=25)
-    _cache_delete((url, "cigar_cashflow", ""), (url, "kv", "cigar_purchases"))
-    return res
-
-
 def add_cigar_customer(name: str, phone: str, initial_amount: int = 0, note: str = "") -> dict:
     url, token = _get_creds()
     res = _raw_post(url, token, {
@@ -754,32 +731,13 @@ def ingest_cigar_order(
     return res
 
 
-def ingest_cigar_purchase(
-    app: str = "",
-    title: str = "",
-    text: str = "",
-    dry_run: bool = False,
-) -> dict:
-    url, token = _get_creds()
-    res = _raw_post(url, token, {
-        "action": "ingest_cigar_purchase",
-        "app": str(app or "").strip(),
-        "title": str(title or "").strip(),
-        "text": str(text or "").strip(),
-        "dryRun": bool(dry_run),
-    }, timeout=25)
-    if not dry_run:
-        _cache_delete((url, "kv", "cigar_purchases"))
-    return res
-
-
 def ingest_clipboard(
     text: str,
     contact: str = "",
     phone: str = "",
     dry_run: bool = False,
 ) -> dict:
-    """만능 클립보드 원클릭 예약 (교재비 · 시가 품목 · 해외 직구 결제 자동 라우팅)."""
+    """만능 클립보드 원클릭 예약 (교재비 · 시가 품목 자동 라우팅)."""
     url, token = _get_creds()
     res = _raw_post(url, token, {
         "action": "ingest_clipboard",
@@ -792,7 +750,6 @@ def ingest_clipboard(
         _cache_delete(
             (url, "kv", "book_requests"),
             (url, "kv", "cigar_orders"),
-            (url, "kv", "cigar_purchases"),
         )
         _cache_delete_prefix("deposit_bundle")
     return res

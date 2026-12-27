@@ -957,11 +957,6 @@ def _cb_apply_clip_preset(text: str):
     st.session_state["dep_clip_sim_text"] = text
 
 
-def _cb_apply_pur_preset(app: str, text: str):
-    st.session_state["dep_pur_sim_app"] = app
-    st.session_state["dep_pur_sim_text"] = text
-
-
 def render():
     today_d = _today_kst()
     _ensure_bundle_loaded(today_d.year, force=False)
@@ -2385,7 +2380,7 @@ def render():
             if "dep_clip_sim_text" not in st.session_state:
                 st.session_state["dep_clip_sim_text"] = "홍길동\n쿠사노 M1, P1 2개씩\n푸엔테 쿠바니토스 내츄럴 1틴\n총 85,000원"
 
-            cp1, cp2, cp3 = st.columns(3)
+            cp1, cp2 = st.columns(2)
             cp1.button(
                 "🚬 시가 품목 예약 샘플",
                 key="clip_sim_p1",
@@ -2398,13 +2393,6 @@ def render():
                 key="clip_sim_p2",
                 on_click=_cb_apply_clip_preset,
                 args=("어머니 길동이 개념 유형 2-1 14250원 이체 주시면 감사드리겠습니다",),
-                use_container_width=True,
-            )
-            cp3.button(
-                "🛒 해외 직구 결제 샘플",
-                key="clip_sim_p3",
-                on_click=_cb_apply_clip_preset,
-                args=("[신한카드 해외승인] CIGARPAGE.COM USD 145.50 일시불",),
                 use_container_width=True,
             )
             clip_txt = st.text_area("클립보드 복사 텍스트", height=85, key="dep_clip_sim_text")
@@ -2422,118 +2410,55 @@ def render():
                         st.info(f"자동 무시됨: `{res.get('reason')}`")
                     else:
                         st.success(f"{res.get('notifyTitle', '✅ 등록 완료')} — {res.get('notifyBody', '')}")
-                        for k_c in ("dep_book_requests", "cigar_orders", "cigar_purchases"):
+                        for k_c in ("dep_book_requests", "cigar_orders"):
                             st.session_state.pop(k_c, None)
                     st.json(res)
                 except Exception as e:
                     st.error(f"전송 실패: {e}")
 
         with st.container(border=True):
-            st.markdown("#### 🧪 4) 해외 시가 직구 카드결제 → 매입 대기함 시뮬레이터")
-            if "dep_pur_sim_app" not in st.session_state:
-                st.session_state["dep_pur_sim_app"] = "신한 SOL페이"
-            if "dep_pur_sim_text" not in st.session_state:
-                st.session_state["dep_pur_sim_text"] = "[해외승인] 신한카드 홍*동 CIGARPAGE.COM USD 145.50 일시불"
-
-            pp1, pp2, pp3 = st.columns(3)
-            pp1.button(
-                "🇺🇸 Cigar Page ($)",
-                key="pur_sim_p1",
-                on_click=_cb_apply_pur_preset,
-                args=("신한 SOL페이", "[해외승인] 신한카드 홍*동 CIGARPAGE.COM USD 145.50 일시불"),
-                use_container_width=True,
-            )
-            pp2.button(
-                "🇺🇸 Best Cigar Prices",
-                key="pur_sim_p2",
-                on_click=_cb_apply_pur_preset,
-                args=("BC 페이북", "BC카드 해외승인 $218.40 BEST CIGAR PRICES 12/27 14:22"),
-                use_container_width=True,
-            )
-            pp3.button(
-                "🇭🇰 COH Cigar (원화 포함)",
-                key="pur_sim_p3",
-                on_click=_cb_apply_pur_preset,
-                args=("하나페이", "[하나카드] 해외결제 승인 CIGAR OF HABANOS $320.00 (약 464,000원)"),
-                use_container_width=True,
-            )
-            p_app = st.text_input("카드 앱 이름", key="dep_pur_sim_app")
-            p_txt = st.text_area("카드 승인 알림 문구", height=75, key="dep_pur_sim_text")
-            pb1, pb2 = st.columns(2)
-            if pb1.button("🔍 직구 결제 파싱 미리보기", key="dep_pur_sim_dry", use_container_width=True):
-                try:
-                    res = sheet_api.ingest_cigar_purchase(p_app, p_app, p_txt, dry_run=True)
-                    st.json(res)
-                except Exception as e:
-                    st.error(f"테스트 실패: {e}")
-            if pb2.button("🚀 시가샵 매입 대기함으로 전송", type="primary", key="dep_pur_sim_live", use_container_width=True):
-                try:
-                    res = sheet_api.ingest_cigar_purchase(p_app, p_app, p_txt, dry_run=False)
-                    if res.get("ignored"):
-                        st.info(f"자동 무시됨: `{res.get('reason')}`")
-                    else:
-                        st.success(f"{res.get('notifyTitle', '✅ 등록 완료')} — {res.get('notifyBody', '')}")
-                        st.session_state.pop("cigar_purchases", None)
-                    st.json(res)
-                except Exception as e:
-                    st.error(f"전송 실패: {e}")
-
-        with st.container(border=True):
-            st.markdown("#### 📱 갤럭시 MacroDroid 매크로 설정 가이드 (인식 → 내 시스템 반영 전용 4개)")
+            st.markdown("#### 📱 갤럭시 MacroDroid 매크로 설정 가이드 (인식 → 내 시스템 반영 전용 3개)")
             st.markdown(
                 """
-> 외부로 문자를 자동 발송하지 않고, **내 폰의 알림·복사 텍스트를 인식해 구글 시트·대시보드에만 반영**하는 4개 매크로 구성입니다.
+> 외부로 문자를 자동 발송하지 않고, **내 폰의 알림·복사 텍스트를 인식해 구글 시트·대시보드에만 반영**하는 3개 매크로 구성입니다.
 
-**매크로 1 (업그레이드) — 은행 입금 알림 자동 수신 + 실패 재시도 + 결과 알림**
-1. **발동 (Triggers):** `기기 이벤트` → `알림` → `알림 수신됨`
+**매크로 1 (`Tuition Macro` 업그레이드) — 은행 입금 알림 자동 수신 + 실패 재시도 + 결과 알림**
+1. **발동 (Triggers):** `Device Events` → `Notification` → `Notification Received`
    * **앱 선택:** `신한 슈퍼SOL`, `우리WON뱅킹`
-   * **텍스트 내용:** **`포함`** → `입금`
+   * **텍스트 내용:** `Contains` → `입금`
 2. **동작 (Actions):**
-   1. `웹 상호작용` → **`HTTP 요청`** (`GET`)
+   1. `Web Interactions` → **`HTTP Request`** (`GET`)
       * **URL:** Apps Script 배포 주소(`/exec`)
       * **쿼리 매개변수 5개:** `action`=`ingest_deposit`, `token`=`API_TOKEN`, `bank`=`{not_app_name}`, `title`=`{not_title}`, `text`=`{not_text}`
-      * **응답을 문자열 변수에 저장:** 체크 → 지역 변수 `resp` 생성
-   2. `조건/반복` → **`If 조건`**: `resp`가 `"ok":true`를 **포함하지 않음** (네트워크 일시 오류 시)
-      * `10초 대기` → 위 `HTTP 요청` 1회 재실행 (결과 `resp`에 저장)
-   3. `조건/반복` → **`If 조건`** 분기 (내 폰 전용 결과 알림):
-      * `resp`가 `"status":"auto_applied"` 또는 `"status":"applied_book"` 포함 → **알림 표시** (조용히): `✅ 입금 자동 반영 완료`
-      * `Else If` `resp`가 `"status":"pending"` 포함 → **알림 표시** (강조): `🔔 확인 대기 입금 도착 (탭하여 대시보드 열기)` → 알림 클릭 동작에 **웹사이트 열기**(대시보드 URL) 연결
-      * `Else If` `resp`가 `"ok":true` 미포함 → **알림 표시** (경고): `⚠️ 입금 전송 실패 — 대시보드에서 확인 필요`
+      * **`Save HTTP response in string variable`:** 체크 → 지역 변수 `resp` 생성
+   2. **`If clause`**: `resp`가 `"ok":true`를 **`Excludes`** (네트워크 일시 오류 시)
+      * `Wait Before Next Action` (`10 seconds`) → 위 `HTTP Request (GET)` 1회 재실행 (결과 `resp`에 저장)
+   3. **`If clause`** 분기 (내 폰 전용 결과 알림):
+      * `resp`가 `"status":"auto_applied"` 또는 `"status":"applied_book"` 포함 → `Display Notification`: `✅ 입금 자동 반영 완료`
+      * `Else If` `resp`가 `"status":"pending"` 포함 → `Display Notification`: `🔔 확인 대기 입금 도착 (탭하여 대시보드 열기)`
+      * `Else If` `resp`가 `"ok":true` 미포함 → `Display Notification`: `⚠️ 입금 전송 실패 — 대시보드에서 확인 필요`
 
 ---
 
-**매크로 2 (기존 유지) — 학부모 교재비 발신 문자 자동 예약**
-1. **발동 (Triggers):** `통화/SMS` → **`SMS 전송됨`** (`모든 연락처`)
-   * **텍스트 내용:** **`일치`** + **정규 표현식 일치 활성화** → `(?s)(?=.*(?<![\d,])(?:[1-5]\d|[1-9]),?\d{3}\s*원)(?=.*(이체|입금|송금)).*`
-2. **동작 (Actions):** `HTTP 요청` (`GET`)
+**매크로 2 (`Book Macro` 유지 · 정규식 확인) — 학부모 교재비 발신 문자 자동 예약**
+1. **발동 (Triggers):** `Call/SMS` → **`SMS Sent`** (`Any Number`)
+   * **텍스트 내용:** `Matches` + **Enable regular expression matching** 체크 → 아래 1줄 입력 (`(?=` 확인, 느낌표 없음):
+     `(?s)(?=.*(?<![\d,])(?:[1-5]\d|[1-9]),?\d{3}\s*원)(?=.*(이체|입금|송금)).*`
+2. **동작 (Actions):** `HTTP Request` (`GET`)
    * **쿼리 매개변수:** `action`=`ingest_book_sms`, `token`=`API_TOKEN`, `contact`=`{sms_name}`, `phone`=`{sms_number}`, `text`=`{sms_message}`
 
 ---
 
-**매크로 3 (신규) — 만능 클립보드 원클릭 예약 (채팅+ · 카톡 · 시가 품목 겸용)**
-* 파란 말풍선(채팅+)·PC 발신·카톡으로 보낸 **교재비 안내**나 **시가 판매 품목**을 복사한 뒤, 상단바 버튼 1번만 누르면 서버가 자동 판별해 등록합니다.
-1. **발동 (Triggers):** `MacroDroid 전용` → **`빠른 설정 타일 클릭`** (타일 1번 활성화 · 갤럭시 상단바 편집에서 `📋 예약등록` 타일 추가)
+**매크로 3 (신규 `만능 예약 퀵타일`) — 채팅+ 교재 · 카톡 시가 품목 원클릭 예약**
+* 파란 말풍선(채팅+)·PC 발신·카톡으로 보낸 **교재비 안내**나 **시가 판매 품목**을 복사한 뒤, 갤럭시 상단바 버튼 1번만 누르면 서버가 자동 판별해 등록합니다.
+1. **발동 (Triggers):** `MacroDroid Specific` → **`Quick Setting Tile`** (`Tile 1` 클릭)
 2. **동작 (Actions):**
-   1. `웹 상호작용` → **`HTTP 요청`** (`GET`)
+   1. `Web Interactions` → **`HTTP Request`** (`GET`)
       * **URL:** 동일한 Apps Script 배포 주소(`/exec`)
       * **쿼리 매개변수 3개:** `action`=`ingest_clipboard`, `token`=`API_TOKEN`, `text`=`{clipboard}`
-      * **응답을 문자열 변수에 저장:** `resp`
-   2. `조건/반복` → **`If 조건`**:
-      * `resp`가 `"ignored":false` 포함 → **팝업 메시지(토스트)**: `✅ 예약 등록 완료!`
-      * `Else` → **팝업 메시지(토스트)**: `⚠️ 인식 실패 (교재비·시가 품목·직구 형식 확인)`
-* *(선택)* 일반 SMS로 시가 품목 안내를 자주 보내신다면, `SMS 전송됨` 트리거에 정규식 `(?is).*(시가|릴로|다비도프|푸엔테|올리바|파드론|코히바|알렉|로키파텔|쿠사노|리가|로부스토|토로|코로나|틴).*`을 추가해 `action=ingest_cigar_order`로 자동 연결할 수도 있습니다.
-
----
-
-**매크로 4 (신규) — 해외 시가 직구 카드결제 알림 → 매입 대기함 자동 수집**
-1. **발동 (Triggers):** `기기 이벤트` → `알림` → `알림 수신됨`
-   * **앱 선택:** 해외 결제에 쓰는 카드 앱 (`신한 SOL페이`, `롯데카드(디지로카)`, `BC 페이북`, `하나페이`, `우리WON카드`, `삼성카드` 등)
-   * **텍스트 내용:** **`일치`** + **정규 표현식 일치 활성화** → `(?is).*(cigar|habanos|ihavanas|famous\s*smoke|smokingpipes).*`
-2. **동작 (Actions):**
-   1. `웹 상호작용` → **`HTTP 요청`** (`GET`)
-      * **URL:** 동일한 Apps Script 배포 주소(`/exec`)
-      * **쿼리 매개변수 5개:** `action`=`ingest_cigar_purchase`, `token`=`API_TOKEN`, `app`=`{not_app_name}`, `title`=`{not_title}`, `text`=`{not_text}`
-      * **응답을 문자열 변수에 저장:** `resp`
-   2. `If` `resp`가 `"ignored":false` 포함 → **알림 표시**: `🛒 시가 직구 매입 대기함에 등록됨`
+      * **`Save HTTP response in string variable`:** `resp`
+   2. **`If clause`**:
+      * `resp`가 `"ignored":false` 포함 → `Popup Message`: `✅ 예약 등록 완료!`
+      * `Else` → `Popup Message`: `⚠️ 인식 실패 (교재비·시가 품목 형식 확인)`
                 """
             )
