@@ -238,7 +238,7 @@ def set_kv_async(key: str, data):
     url, token = _get_creds()
     k_str = str(key)
     _cache_set((url, "kv", k_str), data)
-    if k_str in ("deposit_config", "deposit_queue", "book_requests"):
+    if k_str in ("deposit_config", "deposit_queue", "book_requests", "cigar_orders"):
         _cache_delete_prefix("deposit_bundle")
     _enqueue_bg_post(f"kv:{k_str}", url, token, {"action": "set_kv", "key": k_str, "data": data})
 
@@ -332,7 +332,7 @@ def set_kv(key: str, data) -> dict:
     k_str = str(key)
     res = _raw_post(url, token, {"action": "set_kv", "key": k_str, "data": data}, timeout=25)
     _cache_set((url, "kv", k_str), data)
-    if k_str in ("deposit_config", "deposit_queue", "book_requests"):
+    if k_str in ("deposit_config", "deposit_queue", "book_requests", "cigar_orders"):
         _cache_delete_prefix("deposit_bundle")
     return res
 
@@ -410,6 +410,7 @@ def record_cigar_sale(
     items: list[dict],
     customer: dict | None = None,
     summary_note: str = "",
+    cigar_order_id: str = "",
 ) -> dict:
     url, token = _get_creds()
     payload = {
@@ -420,13 +421,39 @@ def record_cigar_sale(
         "customer": customer,
         "summaryNote": str(summary_note or "").strip(),
     }
+    if cigar_order_id:
+        payload["cigarOrderId"] = str(cigar_order_id).strip()
     res = _raw_post(url, token, payload, timeout=25)
     _cache_delete(
         (url, "cigar_inv_bundle", ""),
         (url, "cigar_cashflow", ""),
         (url, "cigar_customers", ""),
+        (url, "kv", "cigar_orders"),
     )
     _cache_delete_prefix("deposit_bundle")
+    return res
+
+
+def record_cigar_purchase(
+    purchase_date: str,
+    amount_krw: int,
+    vendor: str,
+    note: str = "",
+    purchase_id: str = "",
+) -> dict:
+    """해외 시가 직구 매입 내역을 '시가샵' 시트 '매입' 탭에 1행 추가하고 대기함 항목을 완료 처리."""
+    url, token = _get_creds()
+    payload = {
+        "action": "record_cigar_purchase",
+        "purchaseDate": str(purchase_date or "").strip(),
+        "amountKrw": int(amount_krw or 0),
+        "vendor": str(vendor or "").strip(),
+        "note": str(note or "").strip(),
+    }
+    if purchase_id:
+        payload["purchaseId"] = str(purchase_id).strip()
+    res = _raw_post(url, token, payload, timeout=25)
+    _cache_delete((url, "cigar_cashflow", ""), (url, "kv", "cigar_purchases"))
     return res
 
 
@@ -631,6 +658,8 @@ def get_deposit_quick() -> dict:
             _cache_set((url, "kv", "deposit_queue"), res["queue"])
         if isinstance(res.get("bookRequests"), list):
             _cache_set((url, "kv", "book_requests"), res["bookRequests"])
+        if isinstance(res.get("cigarOrders"), list):
+            _cache_set((url, "kv", "cigar_orders"), res["cigarOrders"])
         return res
     except RuntimeError as e:
         if "Unknown action" not in str(e):
@@ -694,5 +723,76 @@ def ingest_book_sms(
     res = _raw_post(url, token, payload, timeout=25)
     if not dry_run:
         _cache_delete((url, "kv", "book_requests"))
+        _cache_delete_prefix("deposit_bundle")
+    return res
+
+
+def ingest_cigar_order(
+    contact: str = "",
+    text: str = "",
+    phone: str = "",
+    customer_name: str = "",
+    amount: int = 0,
+    dry_run: bool = False,
+) -> dict:
+    url, token = _get_creds()
+    payload = {
+        "action": "ingest_cigar_order",
+        "contact": str(contact or "").strip(),
+        "phone": str(phone or "").strip(),
+        "text": str(text or "").strip(),
+        "dryRun": bool(dry_run),
+    }
+    if customer_name:
+        payload["customerName"] = str(customer_name).strip()
+    if amount:
+        payload["amount"] = int(amount)
+    res = _raw_post(url, token, payload, timeout=25)
+    if not dry_run:
+        _cache_delete((url, "kv", "cigar_orders"))
+        _cache_delete_prefix("deposit_bundle")
+    return res
+
+
+def ingest_cigar_purchase(
+    app: str = "",
+    title: str = "",
+    text: str = "",
+    dry_run: bool = False,
+) -> dict:
+    url, token = _get_creds()
+    res = _raw_post(url, token, {
+        "action": "ingest_cigar_purchase",
+        "app": str(app or "").strip(),
+        "title": str(title or "").strip(),
+        "text": str(text or "").strip(),
+        "dryRun": bool(dry_run),
+    }, timeout=25)
+    if not dry_run:
+        _cache_delete((url, "kv", "cigar_purchases"))
+    return res
+
+
+def ingest_clipboard(
+    text: str,
+    contact: str = "",
+    phone: str = "",
+    dry_run: bool = False,
+) -> dict:
+    """만능 클립보드 원클릭 예약 (교재비 · 시가 품목 · 해외 직구 결제 자동 라우팅)."""
+    url, token = _get_creds()
+    res = _raw_post(url, token, {
+        "action": "ingest_clipboard",
+        "text": str(text or "").strip(),
+        "contact": str(contact or "").strip(),
+        "phone": str(phone or "").strip(),
+        "dryRun": bool(dry_run),
+    }, timeout=25)
+    if not dry_run:
+        _cache_delete(
+            (url, "kv", "book_requests"),
+            (url, "kv", "cigar_orders"),
+            (url, "kv", "cigar_purchases"),
+        )
         _cache_delete_prefix("deposit_bundle")
     return res

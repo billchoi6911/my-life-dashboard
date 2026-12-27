@@ -277,6 +277,7 @@ def _ensure_bundle_loaded(year: int, force: bool = False):
         and "dep_books_inv" in st.session_state
         and year in cache_t
         and "cigar_customers" in st.session_state
+        and "cigar_orders" in st.session_state
     )
     if all_loaded and not force:
         return
@@ -288,6 +289,7 @@ def _ensure_bundle_loaded(year: int, force: bool = False):
         st.session_state.setdefault("dep_books_inv", [])
         cache_t.setdefault(year, {"year": year, "exists": False, "items": [], "sheetName": f"납부내역({year})"})
         st.session_state.setdefault("cigar_customers", {"live": False, "customers": []})
+        st.session_state.setdefault("cigar_orders", [])
         return
 
     try:
@@ -297,6 +299,8 @@ def _ensure_bundle_loaded(year: int, force: bool = False):
         st.session_state["deposit_queue"] = [x for x in q_raw if isinstance(x, dict)] if isinstance(q_raw, list) else []
         br_raw = bundle.get("bookRequests")
         st.session_state["dep_book_requests"] = [x for x in br_raw if isinstance(x, dict)] if isinstance(br_raw, list) else []
+        co_raw = bundle.get("cigarOrders")
+        st.session_state["cigar_orders"] = [x for x in co_raw if isinstance(x, dict)] if isinstance(co_raw, list) else []
         st.session_state["dep_books_inv"] = bundle.get("books") or []
 
         t_res = bundle.get("tuition") or {}
@@ -323,6 +327,7 @@ def _ensure_bundle_loaded(year: int, force: bool = False):
         st.session_state.setdefault("dep_books_inv", [])
         cache_t.setdefault(year, {"year": year, "exists": False, "items": [], "sheetName": f"납부내역({year})"})
         st.session_state.setdefault("cigar_customers", {"live": False, "customers": []})
+        st.session_state.setdefault("cigar_orders", [])
 
 
 def _quick_refresh_deposits():
@@ -337,7 +342,10 @@ def _quick_refresh_deposits():
         br_raw = res.get("bookRequests")
         if isinstance(br_raw, list):
             st.session_state["dep_book_requests"] = [x for x in br_raw if isinstance(x, dict)]
-        st.toast("⚡ 입금 · 교재 문자 최신 상태 확인 완료!")
+        co_raw = res.get("cigarOrders")
+        if isinstance(co_raw, list):
+            st.session_state["cigar_orders"] = [x for x in co_raw if isinstance(x, dict)]
+        st.toast("⚡ 입금 · 교재 · 시가 예약 최신 상태 확인 완료!")
     except Exception as e:
         st.warning(f"빠른 확인 실패: {e}")
 
@@ -657,6 +665,62 @@ def _find_matching_customer(sender: str, sender_core: str, customers: list[dict]
     return hits[0] if len(hits) == 1 else None
 
 
+def _load_cigar_orders(force: bool = False) -> list[dict]:
+    if "cigar_orders" in st.session_state and not force:
+        return st.session_state["cigar_orders"]
+    orders = []
+    if sheet_api.is_configured():
+        try:
+            raw = sheet_api.get_kv("cigar_orders", force=force)
+            if isinstance(raw, list):
+                orders = [x for x in raw if isinstance(x, dict)]
+        except Exception:
+            pass
+    st.session_state["cigar_orders"] = orders
+    return orders
+
+
+def _find_matching_cigar_order_local(dep: dict, cigar_orders: list[dict]) -> dict | None:
+    """입금 카드와 연결된(또는 사후 등록된) 대기 중 시가 품목 예약을 탐색."""
+    waiting = [o for o in (cigar_orders or []) if isinstance(o, dict) and o.get("status") == "waiting"]
+    linked_id = str(dep.get("linkedCigarOrderId") or "").strip()
+    if linked_id:
+        for o in waiting:
+            if str(o.get("id") or "") == linked_id:
+                return o
+        if str(dep.get("suggestedCigarText") or "").strip():
+            return {
+                "id": linked_id,
+                "customerName": str(dep.get("suggestedCigarCustomer") or dep.get("matchedCustomer") or ""),
+                "phone": str(dep.get("suggestedCigarPhone") or ""),
+                "itemsText": str(dep.get("suggestedCigarText") or ""),
+                "amount": _safe_int(dep.get("amount", 0)),
+            }
+    if not waiting:
+        return None
+    cands = {
+        _norm_str(dep.get("matchedCustomer")),
+        _norm_str(dep.get("senderCore")),
+        _norm_str(dep.get("sender")),
+    }
+    cands.discard("")
+    amt = _safe_int(dep.get("amount", 0))
+    cust_hits = [
+        o for o in waiting
+        if (_norm_str(o.get("customerName")) in cands or _norm_str(o.get("contact")) in cands)
+    ]
+    if cust_hits:
+        for o in cust_hits:
+            if amt > 0 and _safe_int(o.get("amount", 0)) == amt:
+                return o
+        return cust_hits[0]
+    if amt >= 10000:
+        amt_hits = [o for o in waiting if _safe_int(o.get("amount", 0)) == amt]
+        if len(amt_hits) == 1:
+            return amt_hits[0]
+    return None
+
+
 def _estimate_card_original(settled_amt: int) -> dict:
     """카드 정산 입금액에서 원 결제금액과 수수료율(신용 0.4% · 체크 0.15% · 혼합)을 역산."""
     amt = _safe_int(settled_amt, 0)
@@ -889,6 +953,15 @@ def _cb_apply_sms_preset(contact: str, text: str):
     st.session_state["dep_sms_sim_text"] = text
 
 
+def _cb_apply_clip_preset(text: str):
+    st.session_state["dep_clip_sim_text"] = text
+
+
+def _cb_apply_pur_preset(app: str, text: str):
+    st.session_state["dep_pur_sim_app"] = app
+    st.session_state["dep_pur_sim_text"] = text
+
+
 def render():
     today_d = _today_kst()
     _ensure_bundle_loaded(today_d.year, force=False)
@@ -899,6 +972,7 @@ def render():
     tuition_bundle = _load_tuition_items(today_d.year)
     tuition_items = tuition_bundle.get("items", [])
     cigar_customers = _load_cigar_customers()
+    cigar_orders = _load_cigar_orders()
 
     if "dep_widget_ver" not in st.session_state:
         st.session_state["dep_widget_ver"] = 0
@@ -1237,24 +1311,42 @@ def render():
 
                         with a_col2:
                             matched_cust = _find_matching_customer(sender, sender_core, cigar_customers)
+                            matched_cigar_ord = _find_matching_cigar_order_local(dep, cigar_orders)
+                            has_cigar_ord = bool(matched_cigar_ord and str(matched_cigar_ord.get("itemsText") or "").strip())
+                            if has_cigar_ord:
+                                ord_preview = str(matched_cigar_ord.get("itemsText") or "").replace("\n", " / ")[:48]
+                                st.caption(f"🚬 품목예약 연결됨: `{ord_preview}`")
+
+                            btn_cigar_lbl = "📦 시가샵 품목 입력 (예약 불러오기)" if has_cigar_ord else "📦 시가샵 품목 입력"
                             if st.button(
-                                "📦 시가샵 품목 입력",
+                                btn_cigar_lbl,
                                 key=f"dep_go_cigar_{did}",
-                                type="primary" if cat == "cigar" else "secondary",
-                                help="시가샵 관리 → 매출관리 탭으로 이동하며 입금자명·금액·날짜를 자동 채워줍니다.",
+                                type="primary" if (cat == "cigar" or has_cigar_ord) else "secondary",
+                                help="시가샵 관리 → 매출관리 탭으로 이동하며 입금자명·예약 품목·금액·날짜를 자동 채워줍니다.",
                                 use_container_width=True,
                             ):
                                 prefill_sender = (
                                     matched_cust["name"]
                                     if matched_cust
-                                    else (sender_core if sender_core != "입금자 미상" else "")
+                                    else (
+                                        str((matched_cigar_ord or {}).get("customerName") or "").strip()
+                                        or (sender_core if sender_core != "입금자 미상" else "")
+                                    )
+                                )
+                                prefill_phone = (
+                                    str(matched_cust.get("phone") or "").strip()
+                                    if matched_cust
+                                    else str((matched_cigar_ord or {}).get("phone") or "").strip()
                                 )
                                 st.session_state["pos_prefill_deposit"] = {
                                     "depositId": did,
                                     "date": dep_date,
                                     "bank": bank,
                                     "sender": prefill_sender,
+                                    "phone": prefill_phone,
                                     "amount": amt,
+                                    "cigarOrderId": str((matched_cigar_ord or {}).get("id") or ""),
+                                    "itemsText": str((matched_cigar_ord or {}).get("itemsText") or "").strip(),
                                 }
                                 st.session_state["pos_draft_ver"] = int(st.session_state.get("pos_draft_ver", 0)) + 1
                                 st.session_state.pop("pos_draft", None)
@@ -1297,6 +1389,7 @@ def render():
                                             items=[],
                                             customer=cust_payload,
                                             summary_note=cg_memo.strip(),
+                                            cigar_order_id=str((matched_cigar_ord or {}).get("id") or ""),
                                         )
                                         dep["status"] = "applied_cigar"
                                         dep["appliedNote"] = (
@@ -1304,7 +1397,7 @@ def render():
                                             + (f" (+손님 {matched_cust['name']})" if cust_payload else "")
                                         )
                                         _save_queue(queue, f"시가샵 매출 ₩{amt:,} 반영 완료!")
-                                        for k_clr in ("cigar_customers", "asset_cigar_cf"):
+                                        for k_clr in ("cigar_customers", "cigar_orders", "asset_cigar_cf"):
                                             st.session_state.pop(k_clr, None)
                                         st.rerun()
                                     except Exception as e:
@@ -2288,28 +2381,159 @@ def render():
                     st.error(f"테스트 실패 (Apps Script 최신 배포 여부를 확인하세요): {e}")
 
         with st.container(border=True):
-            st.markdown("#### 📱 갤럭시 MacroDroid 매크로 설정 가이드 (2개)")
+            st.markdown("#### 🧪 3) 만능 클립보드 퀵타일 · 시가 품목 예약 시뮬레이터")
+            if "dep_clip_sim_text" not in st.session_state:
+                st.session_state["dep_clip_sim_text"] = "홍길동\n쿠사노 M1, P1 2개씩\n푸엔테 쿠바니토스 내츄럴 1틴\n총 85,000원"
+
+            cp1, cp2, cp3 = st.columns(3)
+            cp1.button(
+                "🚬 시가 품목 예약 샘플",
+                key="clip_sim_p1",
+                on_click=_cb_apply_clip_preset,
+                args=("홍길동\n쿠사노 M1, P1 2개씩\n푸엔테 쿠바니토스 내츄럴 1틴\n총 85,000원",),
+                use_container_width=True,
+            )
+            cp2.button(
+                "📚 교재비(채팅+) 샘플",
+                key="clip_sim_p2",
+                on_click=_cb_apply_clip_preset,
+                args=("어머니 길동이 개념 유형 2-1 14250원 이체 주시면 감사드리겠습니다",),
+                use_container_width=True,
+            )
+            cp3.button(
+                "🛒 해외 직구 결제 샘플",
+                key="clip_sim_p3",
+                on_click=_cb_apply_clip_preset,
+                args=("[신한카드 해외승인] CIGARPAGE.COM USD 145.50 일시불",),
+                use_container_width=True,
+            )
+            clip_txt = st.text_area("클립보드 복사 텍스트", height=85, key="dep_clip_sim_text")
+            cb1, cb2 = st.columns(2)
+            if cb1.button("🔍 자동 라우팅 미리보기 (미저장)", key="dep_clip_sim_dry", use_container_width=True):
+                try:
+                    res = sheet_api.ingest_clipboard(clip_txt, dry_run=True)
+                    st.json(res)
+                except Exception as e:
+                    st.error(f"테스트 실패 (Apps Script 최신 배포 여부를 확인하세요): {e}")
+            if cb2.button("🚀 실제 예약함으로 테스트 전송", type="primary", key="dep_clip_sim_live", use_container_width=True):
+                try:
+                    res = sheet_api.ingest_clipboard(clip_txt, dry_run=False)
+                    if res.get("ignored"):
+                        st.info(f"자동 무시됨: `{res.get('reason')}`")
+                    else:
+                        st.success(f"{res.get('notifyTitle', '✅ 등록 완료')} — {res.get('notifyBody', '')}")
+                        for k_c in ("dep_book_requests", "cigar_orders", "cigar_purchases"):
+                            st.session_state.pop(k_c, None)
+                    st.json(res)
+                except Exception as e:
+                    st.error(f"전송 실패: {e}")
+
+        with st.container(border=True):
+            st.markdown("#### 🧪 4) 해외 시가 직구 카드결제 → 매입 대기함 시뮬레이터")
+            if "dep_pur_sim_app" not in st.session_state:
+                st.session_state["dep_pur_sim_app"] = "신한 SOL페이"
+            if "dep_pur_sim_text" not in st.session_state:
+                st.session_state["dep_pur_sim_text"] = "[해외승인] 신한카드 홍*동 CIGARPAGE.COM USD 145.50 일시불"
+
+            pp1, pp2, pp3 = st.columns(3)
+            pp1.button(
+                "🇺🇸 Cigar Page ($)",
+                key="pur_sim_p1",
+                on_click=_cb_apply_pur_preset,
+                args=("신한 SOL페이", "[해외승인] 신한카드 홍*동 CIGARPAGE.COM USD 145.50 일시불"),
+                use_container_width=True,
+            )
+            pp2.button(
+                "🇺🇸 Best Cigar Prices",
+                key="pur_sim_p2",
+                on_click=_cb_apply_pur_preset,
+                args=("BC 페이북", "BC카드 해외승인 $218.40 BEST CIGAR PRICES 12/27 14:22"),
+                use_container_width=True,
+            )
+            pp3.button(
+                "🇭🇰 COH Cigar (원화 포함)",
+                key="pur_sim_p3",
+                on_click=_cb_apply_pur_preset,
+                args=("하나페이", "[하나카드] 해외결제 승인 CIGAR OF HABANOS $320.00 (약 464,000원)"),
+                use_container_width=True,
+            )
+            p_app = st.text_input("카드 앱 이름", key="dep_pur_sim_app")
+            p_txt = st.text_area("카드 승인 알림 문구", height=75, key="dep_pur_sim_text")
+            pb1, pb2 = st.columns(2)
+            if pb1.button("🔍 직구 결제 파싱 미리보기", key="dep_pur_sim_dry", use_container_width=True):
+                try:
+                    res = sheet_api.ingest_cigar_purchase(p_app, p_app, p_txt, dry_run=True)
+                    st.json(res)
+                except Exception as e:
+                    st.error(f"테스트 실패: {e}")
+            if pb2.button("🚀 시가샵 매입 대기함으로 전송", type="primary", key="dep_pur_sim_live", use_container_width=True):
+                try:
+                    res = sheet_api.ingest_cigar_purchase(p_app, p_app, p_txt, dry_run=False)
+                    if res.get("ignored"):
+                        st.info(f"자동 무시됨: `{res.get('reason')}`")
+                    else:
+                        st.success(f"{res.get('notifyTitle', '✅ 등록 완료')} — {res.get('notifyBody', '')}")
+                        st.session_state.pop("cigar_purchases", None)
+                    st.json(res)
+                except Exception as e:
+                    st.error(f"전송 실패: {e}")
+
+        with st.container(border=True):
+            st.markdown("#### 📱 갤럭시 MacroDroid 매크로 설정 가이드 (인식 → 내 시스템 반영 전용 4개)")
             st.markdown(
                 """
-**매크로 1 — 은행 입금 알림 자동 수신**
+> 외부로 문자를 자동 발송하지 않고, **내 폰의 알림·복사 텍스트를 인식해 구글 시트·대시보드에만 반영**하는 4개 매크로 구성입니다.
+
+**매크로 1 (업그레이드) — 은행 입금 알림 자동 수신 + 실패 재시도 + 결과 알림**
 1. **발동 (Triggers):** `기기 이벤트` → `알림` → `알림 수신됨`
    * **앱 선택:** `신한 슈퍼SOL`, `우리WON뱅킹`
    * **텍스트 내용:** **`포함`** → `입금`
-2. **동작 (Actions):** `웹 상호작용` → **`HTTP 요청`** (`GET`)
-   * **URL:** Apps Script 배포 주소(`/exec`)
-   * **쿼리 매개변수 5개:** `action`=`ingest_deposit`, `token`=`API_TOKEN`, `bank`=`{not_app_name}`, `title`=`{not_title}`, `text`=`{not_text}`
+2. **동작 (Actions):**
+   1. `웹 상호작용` → **`HTTP 요청`** (`GET`)
+      * **URL:** Apps Script 배포 주소(`/exec`)
+      * **쿼리 매개변수 5개:** `action`=`ingest_deposit`, `token`=`API_TOKEN`, `bank`=`{not_app_name}`, `title`=`{not_title}`, `text`=`{not_text}`
+      * **응답을 문자열 변수에 저장:** 체크 → 지역 변수 `resp` 생성
+   2. `조건/반복` → **`If 조건`**: `resp`가 `"ok":true`를 **포함하지 않음** (네트워크 일시 오류 시)
+      * `10초 대기` → 위 `HTTP 요청` 1회 재실행 (결과 `resp`에 저장)
+   3. `조건/반복` → **`If 조건`** 분기 (내 폰 전용 결과 알림):
+      * `resp`가 `"status":"auto_applied"` 또는 `"status":"applied_book"` 포함 → **알림 표시** (조용히): `✅ 입금 자동 반영 완료`
+      * `Else If` `resp`가 `"status":"pending"` 포함 → **알림 표시** (강조): `🔔 확인 대기 입금 도착 (탭하여 대시보드 열기)` → 알림 클릭 동작에 **웹사이트 열기**(대시보드 URL) 연결
+      * `Else If` `resp`가 `"ok":true` 미포함 → **알림 표시** (경고): `⚠️ 입금 전송 실패 — 대시보드에서 확인 필요`
 
 ---
 
-**매크로 2 — 학부모 교재비 발신 문자 자동 예약 (`책` 생략 · 절사 금액 지원)**
-1. **발동 (Triggers):** `통화/SMS` → **`SMS 전송됨`**
-   * **연락처:** `모든 연락처`
-   * **텍스트 내용:** **`일치`** 선택 + **정규 표현식 일치 활성화** 체크 → 아래 1줄 입력
-     `(?s)(?=.*(?<![\d,])(?:[1-5]\d|[1-9]),?\d{3}\s*원)(?=.*(이체|입금|송금)).*`
-   * *(1,000원~59,999원 금액 + 이체/입금/송금이 들어간 문자만 감지하므로 `책` 단어를 안 붙여도 잡히고, 10만원 이상 원비·일반 대화는 자동 제외됩니다)*
-2. **동작 (Actions):** `웹 상호작용` → **`HTTP 요청`** (`GET`)
-   * **URL:** 매크로 1과 동일한 Apps Script 배포 주소(`/exec`)
-   * **쿼리 매개변수 5개:** `action`=`ingest_book_sms`, `token`=`API_TOKEN`, `contact`=`{sms_name}` *(매직텍스트: SMS 이름)*, `phone`=`{sms_number}` *(SMS 번호)*, `text`=`{sms_message}` *(SMS 메시지)*
-3. **갤럭시 참고:** 파란 말풍선(채팅+/RCS)이나 장문 MMS가 간혹 누락되는 경우 **`📚 교재 문자 예약`** 탭에서 재고 책 선택 → 문구 복사 & 원클릭 예약을 함께 활용하시면 100% 누락 없이 연동됩니다.
+**매크로 2 (기존 유지) — 학부모 교재비 발신 문자 자동 예약**
+1. **발동 (Triggers):** `통화/SMS` → **`SMS 전송됨`** (`모든 연락처`)
+   * **텍스트 내용:** **`일치`** + **정규 표현식 일치 활성화** → `(?s)(?=.*(?<![\d,])(?:[1-5]\d|[1-9]),?\d{3}\s*원)(?=.*(이체|입금|송금)).*`
+2. **동작 (Actions):** `HTTP 요청` (`GET`)
+   * **쿼리 매개변수:** `action`=`ingest_book_sms`, `token`=`API_TOKEN`, `contact`=`{sms_name}`, `phone`=`{sms_number}`, `text`=`{sms_message}`
+
+---
+
+**매크로 3 (신규) — 만능 클립보드 원클릭 예약 (채팅+ · 카톡 · 시가 품목 겸용)**
+* 파란 말풍선(채팅+)·PC 발신·카톡으로 보낸 **교재비 안내**나 **시가 판매 품목**을 복사한 뒤, 상단바 버튼 1번만 누르면 서버가 자동 판별해 등록합니다.
+1. **발동 (Triggers):** `MacroDroid 전용` → **`빠른 설정 타일 클릭`** (타일 1번 활성화 · 갤럭시 상단바 편집에서 `📋 예약등록` 타일 추가)
+2. **동작 (Actions):**
+   1. `웹 상호작용` → **`HTTP 요청`** (`GET`)
+      * **URL:** 동일한 Apps Script 배포 주소(`/exec`)
+      * **쿼리 매개변수 3개:** `action`=`ingest_clipboard`, `token`=`API_TOKEN`, `text`=`{clipboard}`
+      * **응답을 문자열 변수에 저장:** `resp`
+   2. `조건/반복` → **`If 조건`**:
+      * `resp`가 `"ignored":false` 포함 → **팝업 메시지(토스트)**: `✅ 예약 등록 완료!`
+      * `Else` → **팝업 메시지(토스트)**: `⚠️ 인식 실패 (교재비·시가 품목·직구 형식 확인)`
+* *(선택)* 일반 SMS로 시가 품목 안내를 자주 보내신다면, `SMS 전송됨` 트리거에 정규식 `(?is).*(시가|릴로|다비도프|푸엔테|올리바|파드론|코히바|알렉|로키파텔|쿠사노|리가|로부스토|토로|코로나|틴).*`을 추가해 `action=ingest_cigar_order`로 자동 연결할 수도 있습니다.
+
+---
+
+**매크로 4 (신규) — 해외 시가 직구 카드결제 알림 → 매입 대기함 자동 수집**
+1. **발동 (Triggers):** `기기 이벤트` → `알림` → `알림 수신됨`
+   * **앱 선택:** 해외 결제에 쓰는 카드 앱 (`신한 SOL페이`, `롯데카드(디지로카)`, `BC 페이북`, `하나페이`, `우리WON카드`, `삼성카드` 등)
+   * **텍스트 내용:** **`일치`** + **정규 표현식 일치 활성화** → `(?is).*(cigar|habanos|ihavanas|famous\s*smoke|smokingpipes).*`
+2. **동작 (Actions):**
+   1. `웹 상호작용` → **`HTTP 요청`** (`GET`)
+      * **URL:** 동일한 Apps Script 배포 주소(`/exec`)
+      * **쿼리 매개변수 5개:** `action`=`ingest_cigar_purchase`, `token`=`API_TOKEN`, `app`=`{not_app_name}`, `title`=`{not_title}`, `text`=`{not_text}`
+      * **응답을 문자열 변수에 저장:** `resp`
+   2. `If` `resp`가 `"ignored":false` 포함 → **알림 표시**: `🛒 시가 직구 매입 대기함에 등록됨`
                 """
             )
