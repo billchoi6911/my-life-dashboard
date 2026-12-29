@@ -379,11 +379,11 @@ def _apply_local_book_sale(bk_res: dict, request_id: str = ""):
                 elif inv_act == "deleted":
                     inv.pop(idx)
                 break
-    if request_id and isinstance(st.session_state.get("dep_book_requests"), list):
+    eff_req_ids = {str(x).strip() for x in (request_id, (bk_res or {}).get("completedRequestId", "")) if str(x or "").strip()}
+    if eff_req_ids and isinstance(st.session_state.get("dep_book_requests"), list):
         for req in st.session_state["dep_book_requests"]:
-            if str(req.get("id")) == str(request_id):
+            if str(req.get("id", "")).strip() in eff_req_ids:
                 req["status"] = "completed"
-                break
 
 
 def _load_config(force: bool = False) -> dict:
@@ -517,7 +517,73 @@ def _load_cigar_customers(force: bool = False) -> list[dict]:
     return []
 
 
-def _guess_student_index(dep: dict, tuition_items: list[dict], payer_map: dict, target_month: int) -> int:
+def _find_matching_book_request_local(
+    dep: dict,
+    waiting_reqs: list[dict],
+    student_override: str = "",
+    book_title_override: str = "",
+) -> dict | None:
+    """입금 카드(또는 수동 선택 학생·교재)와 일치하는 대기 중 교재 예약을 실시간 탐색."""
+    waiting = [r for r in (waiting_reqs or []) if isinstance(r, dict) and r.get("status", "waiting") == "waiting"]
+    if not waiting:
+        return None
+    linked_id = str(dep.get("linkedBookRequestId") or "").strip()
+    if linked_id:
+        for r in waiting:
+            if str(r.get("id") or "") == linked_id:
+                return r
+
+    stu_raw = student_override or str(dep.get("matchedStudent") or "")
+    stu_base = _norm_str(re.sub(r"\([^)]*\)", "", stu_raw))
+    title_norm = _norm_str(book_title_override or dep.get("suggestedBookTitle") or "").lower()
+    amt = _safe_int(dep.get("bookAmount", 0)) or _safe_int(dep.get("amount", 0))
+
+    if stu_base:
+        stu_hits = [
+            r for r in waiting
+            if _norm_str(re.sub(r"\([^)]*\)", "", str(r.get("studentName") or ""))) == stu_base
+        ]
+        if stu_hits:
+            if title_norm:
+                for r in stu_hits:
+                    if _norm_str(r.get("matchedBookTitle") or "").lower() == title_norm:
+                        return r
+            if amt > 0:
+                for r in stu_hits:
+                    if _safe_int(r.get("amount", 0)) == amt:
+                        return r
+                for r in stu_hits:
+                    ra = _safe_int(r.get("amount", 0))
+                    if _is_truncated_book_price(ra, amt) or _is_truncated_book_price(amt, ra) or abs(ra - amt) <= 1000:
+                        return r
+            if len(stu_hits) == 1:
+                return stu_hits[0]
+
+    if title_norm and amt > 0:
+        t_hits = [
+            r for r in waiting
+            if _norm_str(r.get("matchedBookTitle") or "").lower() == title_norm
+            and (_safe_int(r.get("amount", 0)) == amt or _is_truncated_book_price(_safe_int(r.get("amount", 0)), amt))
+        ]
+        if len(t_hits) == 1:
+            return t_hits[0]
+
+    if amt > 0:
+        exact_hits = [r for r in waiting if _safe_int(r.get("amount", 0)) == amt]
+        if len(exact_hits) == 1:
+            return exact_hits[0]
+        trunc_hits = [
+            r for r in waiting
+            if _is_truncated_book_price(_safe_int(r.get("amount", 0)), amt)
+            or _is_truncated_book_price(amt, _safe_int(r.get("amount", 0)))
+        ]
+        if len(trunc_hits) == 1:
+            return trunc_hits[0]
+
+    return None
+
+
+def _guess_student_index(dep: dict, tuition_items: list[dict], payer_map: dict, target_month: int, matched_bk_req: dict | None = None) -> int:
     """입금 건에 가장 적합한 학생 드롭다운 기본 인덱스 추론 (0 = 선택 안 함)"""
     if not tuition_items:
         return 0
@@ -558,6 +624,14 @@ def _guess_student_index(dep: dict, tuition_items: list[dict], payer_map: dict, 
             if len(hits) == 1:
                 return hits[0]
 
+    if isinstance(matched_bk_req, dict):
+        req_stu = _norm_str(re.sub(r"\([^)]*\)", "", str(matched_bk_req.get("studentName") or "")))
+        if req_stu:
+            for i, it in enumerate(tuition_items):
+                it_base = _norm_str(re.sub(r"\([^)]*\)", "", str(it.get("name") or it.get("rawName") or "")))
+                if it_base == req_stu:
+                    return i + 1
+
     amt = _safe_int(dep.get("amount", 0))
     if amt > 0:
         unpaid_same_amt = [
@@ -593,13 +667,14 @@ def _strip_book_core(title: str) -> str:
     return s
 
 
-def _guess_book_index(dep: dict, books_inv: list[dict]) -> int:
+def _guess_book_index(dep: dict, books_inv: list[dict], matched_bk_req: dict | None = None) -> int:
     """교재비 입금 건에 가장 적합한 재고 책 드롭다운 인덱스 추론 (책 이름 우선 + 끝자리 절사 금액 지원)."""
     if not books_inv:
         return 0
-    s_title = _norm_str(dep.get("suggestedBookTitle", ""))
-    s_grade = str(dep.get("suggestedBookGrade", "") or "").strip().upper()
-    s_id = _safe_int(dep.get("suggestedBookId", 0))
+    s_title = _norm_str(dep.get("suggestedBookTitle", "")) or _norm_str((matched_bk_req or {}).get("matchedBookTitle", ""))
+    s_grade = (str(dep.get("suggestedBookGrade", "") or "").strip().upper()
+               or str((matched_bk_req or {}).get("matchedBookGrade", "") or "").strip().upper())
+    s_id = _safe_int(dep.get("suggestedBookId", 0)) or _safe_int((matched_bk_req or {}).get("matchedBookId", 0))
 
     # 1순위: 문자 예약 또는 입금 파싱으로 제안된 교재명 정확/핵심 일치
     if s_title:
@@ -1119,11 +1194,25 @@ def render():
                         )
                         top2.caption(f"🕒 {rec_at}")
 
+                        matched_bk_req = (
+                            _find_matching_book_request_local(dep, waiting_book_reqs)
+                            if (cat in ("book", "academy_book") or amt < _safe_int(cfg.get("bookMaxAmount", 60000), 60000))
+                            else None
+                        )
+                        if matched_bk_req and not linked_req_id:
+                            linked_req_id = str(matched_bk_req.get("id") or "")
+
                         if dep.get("appliedNote"):
                             st.caption(f"💡 {dep['appliedNote']}")
                         if dep.get("suggestedBookTitle"):
                             st.caption(
                                 f"📩 문자/재고 추천 교재: **[{dep.get('suggestedBookGrade', '')}급] {dep['suggestedBookTitle']}**"
+                            )
+                        elif matched_bk_req:
+                            st.caption(
+                                f"📩 교재 예약 일치 추천: **{matched_bk_req.get('studentName') or '학생미상'}** · "
+                                f"**[{matched_bk_req.get('matchedBookGrade', '')}급] {matched_bk_req.get('matchedBookTitle', '')}** "
+                                f"(₩{_safe_int(matched_bk_req.get('amount', 0)):,})"
                             )
 
                         with st.expander("원본 알림 문구 보기", expanded=False):
@@ -1133,7 +1222,7 @@ def render():
                         a_col1, a_col2, a_col3 = st.columns([3.2, 2.0, 1.2])
 
                         with a_col1:
-                            def_stu_idx = _guess_student_index(dep, tuition_items, cfg.get("payerMap", {}), target_month)
+                            def_stu_idx = _guess_student_index(dep, tuition_items, cfg.get("payerMap", {}), target_month, matched_bk_req=matched_bk_req)
                             sc1, sc2 = st.columns([3.0, 1.2])
                             sel_stu_idx = sc1.selectbox(
                                 "학생 선택",
@@ -1156,7 +1245,7 @@ def render():
                             sel_book_idx = 0
                             combo_also_book = False
                             if cat in ("book", "academy_book") or amt < _safe_int(cfg.get("bookMaxAmount", 60000), 60000):
-                                def_bk_idx = _guess_book_index(dep, books_inv)
+                                def_bk_idx = _guess_book_index(dep, books_inv, matched_bk_req=matched_bk_req)
                                 sel_book_idx = st.selectbox(
                                     "차감할 교재 선택 ('학원' 시트 '책' 탭)",
                                     options=list(range(len(book_labels))),
@@ -1218,17 +1307,18 @@ def render():
                                             request_id=linked_req_id,
                                             note=f"원비+교재비 합산({sender})",
                                         )
+                                        done_combo_req = str(bk_res.get("completedRequestId") or linked_req_id or "")
                                         dep["appliedBookInfo"] = {
                                             "saleDate": dep_date,
                                             "amount": book_amt,
                                             "removedBook": bk_res.get("removedBook"),
-                                            "requestId": linked_req_id,
+                                            "requestId": done_combo_req,
                                         }
                                         extra_bk = (
                                             f" + 📚 책매출 ₩{book_amt:,}"
                                             + (f" ({chosen_bk['title']} 재고삭제)" if chosen_bk else "")
                                         )
-                                        _apply_local_book_sale(bk_res, linked_req_id)
+                                        _apply_local_book_sale(bk_res, done_combo_req)
 
                                     dep["status"] = "applied_academy"
                                     dep["matchedStudent"] = chosen_it["name"]
@@ -1265,6 +1355,13 @@ def render():
                                             _save_config(cfg, f"'{learn_key}' → '{stu_name}' 매핑을 학습했습니다.")
 
                                     chosen_bk = books_inv[sel_book_idx - 1] if sel_book_idx > 0 else None
+                                    eff_req_obj = _find_matching_book_request_local(
+                                        dep,
+                                        waiting_book_reqs,
+                                        student_override=stu_name,
+                                        book_title_override=chosen_bk["title"] if chosen_bk else "",
+                                    )
+                                    eff_req_id = linked_req_id or (str(eff_req_obj.get("id") or "") if eff_req_obj else "")
                                     bk_res = sheet_api.record_book_sale(
                                         sale_date=dep_date,
                                         amount=amt,
@@ -1273,9 +1370,10 @@ def render():
                                         book_grade=chosen_bk["grade"] if chosen_bk else "",
                                         book_id=int(chosen_bk.get("id", 0)) if chosen_bk else 0,
                                         remove_from_inventory=bool(chosen_bk),
-                                        request_id=linked_req_id,
+                                        request_id=eff_req_id,
                                         note=f"입금자동화({bank} · {sender})",
                                     )
+                                    done_req_id = str(bk_res.get("completedRequestId") or eff_req_id or "")
                                     dep["status"] = "applied_book"
                                     dep["category"] = "book"
                                     dep["bookAmount"] = amt
@@ -1283,7 +1381,7 @@ def render():
                                         "saleDate": dep_date,
                                         "amount": amt,
                                         "removedBook": bk_res.get("removedBook"),
-                                        "requestId": linked_req_id,
+                                        "requestId": done_req_id,
                                     }
                                     inv_msg = (
                                         f" · '{chosen_bk['title']}' 재고 삭제"
@@ -1298,7 +1396,7 @@ def render():
                                     dep["appliedNote"] = (
                                         f"📚 '책' 탭 {bk_res.get('month', cur_ym)} 매출 +₩{amt:,}{inv_msg}{stu_suffix}"
                                     )
-                                    _apply_local_book_sale(bk_res, linked_req_id)
+                                    _apply_local_book_sale(bk_res, done_req_id)
                                     _save_queue(queue, f"'책' 탭 매출 ₩{amt:,} 반영 완료!")
                                     st.rerun()
                                 except Exception as e:
