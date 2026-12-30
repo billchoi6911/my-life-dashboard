@@ -693,13 +693,15 @@ _SHARED_SUFFIX_WORDS = {
 _PHONE_RE = re.compile(r"01[016789][-.\s]?\d{3,4}[-.\s]?\d{4}")
 _TOTAL_PREFIX_RE = re.compile(r"^(?:총액|총금액|총계|총|합계|결제|금액|계)\s*[:：]?\s*", re.IGNORECASE)
 _QTY_EACH_PREFIX_RE = re.compile(
-    r"(?:^|\s)(?:각각|각)\s*(\d{1,3})\s*(개비|개|틴|박스|갑|봉|병|세트|set|tin|box|ea)?\s*(씩)?\s*$",
+    r"(?:^|\s)(?:각각|각)\s*(\d{1,3})\s*(개비|개|스틱|stick|틴|통|박스|갑|봉|병|세트|set|tin|box|ea)?\s*(씩)?\s*$",
     re.IGNORECASE,
 )
 _QTY_UNIT_RE = re.compile(
-    r"(?:^|\s)(\d{1,3})\s*(개비|개|틴|박스|갑|봉|병|세트|set|tin|box|ea)\s*(씩)?\s*$",
+    r"(?:^|\s)(\d{1,3})\s*(개비|개|스틱|stick|틴|통|박스|갑|봉|병|세트|set|tin|box|ea)\s*(씩)?\s*$",
     re.IGNORECASE,
 )
+_LOOSE_KEYWORD_RE = re.compile(r"(?:낱개|개별|단발|개비|스틱|\bstick\b)", re.IGNORECASE)
+_TIN_EXPLICIT_RE = re.compile(r"(?:^|[\s\d])(?:틴|tin|통)(?:씩|[\s]|$)", re.IGNORECASE)
 _QTY_X_RE = re.compile(r"(?:\s*[xX×*]\s*)(\d{1,3})\s*(씩)?\s*$")
 _QTY_BARE_EACH_RE = re.compile(r"(?:^|\s)(\d{1,3})\s*씩\s*$")
 _KO_CIGAR_HINTS = {ko for ko, _ in KO_EN_DICT}
@@ -774,36 +776,69 @@ def _is_total_amount_line(line: str) -> int | None:
 
 def _unit_hint_from_str(unit_str: str) -> str:
     u = str(unit_str or "").lower()
-    if "틴" in u or "tin" in u:
+    if "틴" in u or "tin" in u or "통" in u:
         return "틴"
     if "박스" in u or "box" in u:
         return "박스"
     return ""
 
 
-def _extract_qty_suffix(text: str) -> tuple[str, int | None, str, bool]:
-    """문장 끝 수량 표현('2개씩', '각 2개', '2틴', 'x3')을 추출 -> (본문, 수량|None, 단위힌트, 각/씩여부)"""
+def _classify_sale_unit(raw_text: str, raw_unit_str: str) -> str:
+    """판매 단위 판별 -> 'tin' | 'loose' | 'ea' | 'box' | '' (시가릴로 틴 vs 낱개 개비 구분용)."""
+    u = str(raw_unit_str or "").strip().lower()
+    s = str(raw_text or "").strip()
+    if u in ("틴", "tin", "통"):
+        return "tin"
+    if u in ("개비", "스틱", "stick") or _LOOSE_KEYWORD_RE.search(s):
+        return "loose"
+    if u in ("박스", "box"):
+        return "box"
+    if _TIN_EXPLICIT_RE.search(s):
+        return "tin"
+    if u in ("개", "ea"):
+        return "ea"
+    return ""
+
+
+def _clean_loose_words_from_query(text: str) -> str:
+    s = re.sub(r"(?:^|\s)(?:낱개로|낱개|개별로|개별|단발)(?=\s|$)", " ", str(text or ""))
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _extract_sticks_per_tin(item_name: str) -> int | None:
+    m = re.search(r"(\d{1,2})\s*개입", str(item_name or ""))
+    if m:
+        n = int(m.group(1))
+        if n > 0:
+            return n
+    return None
+
+
+def _extract_qty_suffix(text: str) -> tuple[str, int | None, str, bool, str]:
+    """문장 끝 수량 표현('2개씩', '3개비', '2틴', 'x3')을 추출 -> (본문, 수량|None, 단위힌트, 각/씩여부, 원본단위)"""
     s = str(text or "").strip()
     if not s:
-        return "", None, "", False
+        return "", None, "", False, ""
 
     m = _QTY_EACH_PREFIX_RE.search(s)
     if m:
-        return s[:m.start()].strip(), max(1, int(m.group(1))), _unit_hint_from_str(m.group(2)), True
+        ru = str(m.group(2) or "").strip()
+        return s[:m.start()].strip(), max(1, int(m.group(1))), _unit_hint_from_str(ru), True, ru
 
     m = _QTY_UNIT_RE.search(s)
     if m:
-        return s[:m.start()].strip(), max(1, int(m.group(1))), _unit_hint_from_str(m.group(2)), bool(m.group(3))
+        ru = str(m.group(2) or "").strip()
+        return s[:m.start()].strip(), max(1, int(m.group(1))), _unit_hint_from_str(ru), bool(m.group(3)), ru
 
     m = _QTY_X_RE.search(s)
     if m:
-        return s[:m.start()].strip(), max(1, int(m.group(1))), "", bool(m.group(2))
+        return s[:m.start()].strip(), max(1, int(m.group(1))), "", bool(m.group(2)), ""
 
     m = _QTY_BARE_EACH_RE.search(s)
     if m:
-        return s[:m.start()].strip(), max(1, int(m.group(1))), "", True
+        return s[:m.start()].strip(), max(1, int(m.group(1))), "", True, ""
 
-    return s, None, "", False
+    return s, None, "", False, ""
 
 
 def _split_outside_parens(text: str) -> list[str]:
@@ -868,46 +903,51 @@ def _expand_item_line(line: str) -> list[dict]:
 
     raw_segs = _split_outside_parens(raw_line)
 
-    # Case 1: 각 쉼표 구간에 개별 수량이 적힌 경우 (예: "쿠사노 M1 2개, P1 3개" / "프로젝트 40 토로 3개, 쿠바니토스 내츄럴 2틴")
+    # Case 1: 각 쉼표 구간에 개별 수량이 적힌 경우 (예: "쿠사노 M1 2개, P1 3개" / "프로젝트 40 토로 3개, 쿠바니토스 내츄럴 3개비")
     if len(raw_segs) >= 2 and any(_extract_qty_suffix(seg)[1] is not None for seg in raw_segs[:-1]):
         parsed_segs = [_extract_qty_suffix(seg) for seg in raw_segs]
-        first_toks = parsed_segs[0][0].split()
+        first_toks = _clean_loose_words_from_query(parsed_segs[0][0]).split()
         out = []
-        for idx, (seg_body, seg_qty, seg_unit, _) in enumerate(parsed_segs):
+        for idx, (seg_body, seg_qty, seg_unit, _, seg_raw_unit) in enumerate(parsed_segs):
             if not seg_body:
                 continue
             qty_f = seg_qty if seg_qty is not None else 1
+            sale_u = _classify_sale_unit(raw_segs[idx], seg_raw_unit)
+            clean_body = _clean_loose_words_from_query(seg_body)
             if idx == 0:
-                expanded = seg_body
+                expanded = clean_body
             else:
-                p_toks = seg_body.split()
-                if (not _starts_with_brand(seg_body)) and len(p_toks) < len(first_toks):
+                p_toks = clean_body.split()
+                if (not _starts_with_brand(clean_body)) and len(p_toks) < len(first_toks):
                     prefix = first_toks[: len(first_toks) - len(p_toks)]
                     expanded = " ".join(prefix + p_toks)
                 else:
-                    expanded = seg_body
+                    expanded = clean_body
             q_final = _attach_unit(expanded, seg_unit)
-            unit_lbl = seg_unit if seg_unit else "개"
+            unit_lbl = seg_raw_unit if seg_raw_unit else (seg_unit if seg_unit else "개")
             out.append({
                 "rawLine": f"{expanded} {qty_f}{unit_lbl}",
                 "query": q_final,
                 "qty": qty_f,
+                "saleUnit": sale_u,
             })
         return out
 
-    # Case 2: 줄 끝에 공통 수량이 붙은 경우 (예: "쿠사노 M1,P1 2개씩", "푸엔테 쿠바니토스 내츄럴, 마두로 2틴씩")
-    body, shared_qty, unit_hint, _ = _extract_qty_suffix(raw_line)
+    # Case 2: 줄 끝에 공통 수량이 붙은 경우 (예: "쿠사노 M1,P1 2개씩", "푸엔테 쿠바니토스 내츄럴, 마두로 3개비씩")
+    body, shared_qty, unit_hint, _, raw_unit = _extract_qty_suffix(raw_line)
     qty_val = shared_qty if shared_qty is not None else 1
+    sale_u_shared = _classify_sale_unit(raw_line, raw_unit)
     parts = _split_outside_parens(body)
 
     if len(parts) <= 1:
-        q_final = _attach_unit(body, unit_hint)
-        return [{"rawLine": raw_line, "query": q_final, "qty": qty_val}] if q_final else []
+        clean_b = _clean_loose_words_from_query(body)
+        q_final = _attach_unit(clean_b, unit_hint)
+        return [{"rawLine": raw_line, "query": q_final, "qty": qty_val, "saleUnit": sale_u_shared}] if q_final else []
 
     # 마지막 항목 끝의 공통 비톨라/접미어 감지 (예: "올리바 세리에 O, G 로부스토 1개씩")
     shared_suffix = ""
-    first_toks = parts[0].split()
-    last_toks = parts[-1].split()
+    first_toks = _clean_loose_words_from_query(parts[0]).split()
+    last_toks = _clean_loose_words_from_query(parts[-1]).split()
     if (
         len(first_toks) >= 2
         and len(last_toks) >= 2
@@ -919,21 +959,23 @@ def _expand_item_line(line: str) -> list[dict]:
         shared_suffix = last_toks[-1]
         parts[-1] = " ".join(last_toks[:-1]).strip()
 
-    first_toks = parts[0].split()
-    unit_lbl = unit_hint if unit_hint else "개"
+    first_toks = _clean_loose_words_from_query(parts[0]).split()
+    unit_lbl = raw_unit if raw_unit else (unit_hint if unit_hint else "개")
     out = []
     for idx, p in enumerate(parts):
         if not p:
             continue
+        sale_u_p = _classify_sale_unit(p, raw_unit) or sale_u_shared
+        cp = _clean_loose_words_from_query(p)
         if idx == 0:
-            base = p
+            base = cp
         else:
-            p_toks = p.split()
-            if (not _starts_with_brand(p)) and len(p_toks) < len(first_toks):
+            p_toks = cp.split()
+            if (not _starts_with_brand(cp)) and len(p_toks) < len(first_toks):
                 prefix = first_toks[: len(first_toks) - len(p_toks)]
                 base = " ".join(prefix + p_toks)
             else:
-                base = p
+                base = cp
         if shared_suffix and shared_suffix.lower() not in base.lower().split():
             base = f"{base} {shared_suffix}".strip()
         q_final = _attach_unit(base, unit_hint)
@@ -941,6 +983,7 @@ def _expand_item_line(line: str) -> list[dict]:
             "rawLine": f"{base} {qty_val}{unit_lbl}",
             "query": q_final,
             "qty": qty_val,
+            "saleUnit": sale_u_p,
         })
     return out
 
@@ -1705,8 +1748,8 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
         c_dt, c_hint = st.columns([1.6, 4.4])
         sale_date = c_dt.date_input("판매일", value=default_sale_d, key=f"pos_sale_date_{dver}")
         c_hint.caption(
-            "입력 예시 (기존 손님은 이름만 적어도 자동 인식 · 여러 품목은 쉼표 + `2개씩` 지원):\n"
-            "`홍길동` (또는 `홍길동 010-4444-4685`) / `쿠사노 M1,P1 2개씩` / `푸엔테 쿠바니토스 내츄럴 2틴` / `총 25만원`"
+            "입력 예시 (기존 손님은 이름만 가능 · 시가릴로는 `2틴`=재고차감, `3개비`/`낱개 3개`=재고 유지 자동 인식):\n"
+            "`홍길동` / `쿠사노 M1,P1 2개씩` / `푸엔테 쿠바니토스 내츄럴 3개비` (재고유지) / `총 25만원`"
         )
 
         raw_txt = st.text_area(
@@ -1738,6 +1781,7 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
                         "rawLine": pi["rawLine"],
                         "query": pi["query"],
                         "qty": pi["qty"],
+                        "saleUnit": pi.get("saleUnit", ""),
                         "topScore": top_score,
                         "candidates": ranked[:10],
                     })
@@ -1883,13 +1927,43 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
                             r3.error("선택 필요")
                         else:
                             matched_it = item_by_key[final_key]
-                            after_qty = matched_it["qty"] - int(qty_val)
-                            line_amt = matched_it["price"] * int(qty_val)
-                            auto_sum += line_amt
-                            if after_qty < 0:
-                                r3.warning(f"⚠️ 재고 부족 ({matched_it['qty']}→0)")
+                            is_cigarillo_tin = (matched_it.get("type") == "틴(시가릴로)")
+                            sale_unit_hint = str(pi.get("saleUnit") or "")
+                            auto_loose = bool(is_cigarillo_tin and sale_unit_hint in ("loose", "ea"))
+
+                            no_deduct = False
+                            if is_cigarillo_tin:
+                                loose_help = (
+                                    "체크 시 틴 재고는 차감하지 않고 매출 금액과 손님 구매 메모에만 '개비'로 기록합니다. "
+                                    "(틴 통째로 판매한 경우 체크를 해제하세요.)"
+                                )
+                                no_deduct = st.checkbox(
+                                    "🚬 시가릴로 낱개(개비) 구매 — 재고 변화 없음 (매출·메모만 기록)",
+                                    value=auto_loose,
+                                    key=f"pos_loose_{seq}_{idx}_{final_key}",
+                                    help=loose_help,
+                                )
+
+                            if no_deduct:
+                                sticks_cnt = _extract_sticks_per_tin(matched_it["name"])
+                                if sticks_cnt and matched_it["price"] > 0:
+                                    stick_price = int(round((matched_it["price"] / sticks_cnt) / 100.0)) * 100
+                                    line_amt = stick_price * int(qty_val)
+                                    r3.info(f"🚬 개비 판매 · 재고 유지 ({matched_it['qty']}틴) · 추정 ₩{line_amt:,}")
+                                else:
+                                    line_amt = 0
+                                    r3.info(f"🚬 개비 판매 · 재고 유지 ({matched_it['qty']}틴)")
+                                auto_sum += line_amt
+                                unit_label = "개비"
                             else:
-                                r3.success(f"재고 {matched_it['qty']}→{after_qty}개")
+                                after_qty = matched_it["qty"] - int(qty_val)
+                                line_amt = matched_it["price"] * int(qty_val)
+                                auto_sum += line_amt
+                                unit_label = "틴" if is_cigarillo_tin else "개"
+                                if after_qty < 0:
+                                    r3.warning(f"⚠️ 재고 부족 ({matched_it['qty']}→0)")
+                                else:
+                                    r3.success(f"재고 {matched_it['qty']}→{after_qty}{unit_label}")
 
                             resolved_items.append({
                                 "brand": matched_it["brand"],
@@ -1898,6 +1972,8 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
                                 "price": matched_it["price"],
                                 "lineAmt": line_amt,
                                 "curQty": matched_it["qty"],
+                                "noDeduct": no_deduct,
+                                "unitLabel": unit_label,
                             })
 
                             # 자동 매칭이 아니었거나 다른 후보를 선택했다면 별칭 자동 학습 옵션 제공
@@ -2149,7 +2225,13 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
                 st.warning("⚠️ 최종 매출 금액이 0원입니다. 금액을 입력해 주세요.")
 
             # 반영될 내용 요약
-            items_summary = ", ".join(f"{x['name']} {x['qty']}개" for x in resolved_items) if resolved_items else "품목 차감 없음"
+            if resolved_items:
+                items_summary = ", ".join(
+                    f"{x['name']} {x['qty']}{x.get('unitLabel', '개')}" + ("(재고유지)" if x.get("noDeduct") else "")
+                    for x in resolved_items
+                )
+            else:
+                items_summary = "품목 차감 없음"
             cust_summary = (
                 f"{customer_payload['name']} ({'기존 이어쓰기' if customer_payload['mode'] == 'existing' else '신규 등록'})"
                 if customer_payload
@@ -2170,10 +2252,16 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
                     summary_note = f"{draft['saleDate']} | {items_summary}"
                     try:
                         linked_order_id = str((prefill or {}).get("cigarOrderId") or "").strip()
+                        deduct_items = [
+                            {"brand": x["brand"], "name": x["name"], "qty": x["qty"]}
+                            for x in resolved_items
+                            if not x.get("noDeduct")
+                        ]
+                        loose_cnt = sum(1 for x in resolved_items if x.get("noDeduct"))
                         res = sheet_api.record_cigar_sale(
                             sale_date=draft["saleDate"],
                             total_amount=int(final_amount),
-                            items=[{"brand": x["brand"], "name": x["name"], "qty": x["qty"]} for x in resolved_items],
+                            items=deduct_items,
                             customer=customer_payload,
                             summary_note=summary_note,
                             cigar_order_id=linked_order_id,
@@ -2209,9 +2297,20 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
                             except Exception:
                                 pass
 
+                        sync_info = res.get("summarySync") if isinstance(res.get("summarySync"), dict) else {}
+                        sync_bits = []
+                        if sync_info.get("isNewMonth") and sync_info.get("addedMonths"):
+                            sync_bits.append(f"새 월 열 추가({', '.join(sync_info['addedMonths'])})")
+                        elif sync_info.get("monthHeader"):
+                            sync_bits.append(f"{sync_info['monthHeader']} 월합계 자동 갱신")
+                        if sync_info.get("collapsedPrevYear"):
+                            sync_bits.append(f"{sync_info['collapsedPrevYear']}년 월별 열 자동 접기")
+                        sync_txt = f" · 📊 {' · '.join(sync_bits)}" if sync_bits else ""
+                        loose_txt = f" (개비 {loose_cnt}종 재고유지)" if loose_cnt > 0 else ""
+
                         st.session_state["pos_last_success"] = (
                             f"✅ **시트 일괄 반영 완료!** — "
-                            f"재고 {ded_cnt}종 차감 · `매출` 탭 ₩{int(final_amount):,} 기록({draft['saleDate']}) · {c_msg}"
+                            f"재고 {ded_cnt}종 차감{loose_txt} · `매출` 탭 ₩{int(final_amount):,} 기록({draft['saleDate']}) · {c_msg}{sync_txt}"
                         )
                         st.session_state.pop("pos_draft", None)
                         st.session_state["pos_draft_ver"] = dver + 1
@@ -2242,6 +2341,41 @@ def _render_sales_tab(items: list[dict], cust_bundle: dict, aliases: dict[str, s
                         for r in rs
                     ])
                     st.dataframe(df_rs, use_container_width=True, hide_index=True)
+                sc_b1, sc_b2 = st.columns([2.4, 2.6])
+                if sc_b1.button(
+                    f"📊 {today_d.year}년 월별 SUMIFS 수식 지금 정리",
+                    key="cigar_sync_sales_sheet_btn",
+                    help="매출 시트의 올해 월별 매출 수식을 동적 SUMIFS로 일괄 정비하고, 연도 합계·누적매출을 동기화합니다.",
+                    use_container_width=True,
+                ):
+                    try:
+                        s_res = sheet_api.sync_cigar_sales_sheet(
+                            target_date=today_d.isoformat(),
+                            refresh_year_months=True,
+                            collapse_prev_year=False,
+                        )
+                        st.session_state.pop("asset_cigar_cf", None)
+                        st.toast(f"☁️ 매출 시트 수식 정리 완료! ({(s_res.get('summarySync') or {}).get('monthHeader', '')})")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"시트 수식 정리 실패 (Apps Script 최신 배포 여부를 확인하세요): {e}")
+                if sc_b2.button(
+                    f"📁 {today_d.year - 1}년 월별 열 접기 + {today_d.year}년 시작 정리",
+                    key="cigar_collapse_prev_yr_btn",
+                    help=f"직전 연도({today_d.year - 1}년) 월별 매출 열을 그룹화해 접고 {today_d.year}년 매출·누적매출 수식을 맞춥니다.",
+                    use_container_width=True,
+                ):
+                    try:
+                        s_res = sheet_api.sync_cigar_sales_sheet(
+                            target_date=today_d.isoformat(),
+                            refresh_year_months=True,
+                            collapse_prev_year=True,
+                        )
+                        st.session_state.pop("asset_cigar_cf", None)
+                        st.toast(f"☁️ {today_d.year - 1}년 열 접기 및 {today_d.year}년 매출 동기화 완료!")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"연도 전환 정리 실패: {e}")
             else:
                 st.caption("실시간 매출 내역을 불러오려면 Apps Script에 `CIGAR_SALES_SHEET_ID`와 `readCigarCashflow`가 배포되어 있어야 합니다.")
         except Exception as e:

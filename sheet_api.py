@@ -434,6 +434,23 @@ def record_cigar_sale(
     return res
 
 
+def sync_cigar_sales_sheet(
+    target_date: str = "",
+    refresh_year_months: bool = True,
+    collapse_prev_year: bool = False,
+) -> dict:
+    """시가샵 '매출' 탭의 월별 SUMIFS 수식·새 월 열·연도별 합계·직전 연도 열 접기를 동기화."""
+    url, token = _get_creds()
+    res = _raw_post(url, token, {
+        "action": "sync_cigar_sales_sheet",
+        "targetDate": str(target_date or "").strip(),
+        "refreshYearMonths": bool(refresh_year_months),
+        "collapsePrevYear": bool(collapse_prev_year),
+    }, timeout=25)
+    _cache_delete((url, "cigar_cashflow", ""))
+    return res
+
+
 def add_cigar_customer(name: str, phone: str, initial_amount: int = 0, note: str = "") -> dict:
     url, token = _get_creds()
     res = _raw_post(url, token, {
