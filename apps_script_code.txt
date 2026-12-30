@@ -1,0 +1,3427 @@
+// =========================================================================
+// 나의 통합 대시보드 - 구글 시트 양방향 연동 통합 허브 (Apps Script)
+// =========================================================================
+const API_TOKEN        = "dash_XOzRR8A-9WGbbM7MxGvJ1DOM";
+const HEALTH_SHEET_ID  = "1fnAwKvlJvJc4diINwCFiDe_EXbds99S-NubUSLZFxd0";   // 캘린더·통합 DB 시트
+const ACADEMY_SHEET_ID = "1BSLklP3PoMvdaYu6QJIRG7HScHmPO7hEMp5wqBHq9yg";  // 학원 시트 ('책', '납부내역(YYYY)' 탭)
+const CIGAR_SHEET_ID   = "10aoc2Ztd92EWaytOWpyMka03VMythgLT0oh2UHO38Ug";    // 서산시가하우스 시트 ('전체재고' 탭)
+const CIGAR_SALES_SHEET_ID = "1AcOvAQWok74BxW4iJI2yJmDJ1VoU9yB81M_w-mwE81w"; // 구글 드라이브 '시가샵' 시트 URL의 /d/ 뒤 ID
+
+const KV_TAB_NAME = "통합_DB";
+const HEALTH_SUMMARY_TAB = "일간요약";
+const CHUNK_SIZE = 40000; // 구글 시트 셀당 50,000자 제한 방지
+
+// 실행 1회 내 스프레드시트 객체 캐시 (중복 openById 방지 → 속도 최적화)
+var _SS_CACHE = {};
+
+function _openSheetCached(sheetId) {
+  if (!_SS_CACHE[sheetId]) {
+    _SS_CACHE[sheetId] = SpreadsheetApp.openById(sheetId);
+  }
+  return _SS_CACHE[sheetId];
+}
+
+// 유재고 88종 초기 매입일·매입수량·매입처 매핑 (시트 미기재 시 기본값 & 원클릭 일괄 반영용)
+const INITIAL_CIGAR_META_LINES = [
+  "Aging Room|Quattro Nicaragua Vibrato|2026-08-14|2|Cigar Page (Dirty Dozen #1)",
+  "AJ Fernandez|Viva La Vida 5 Years Anniversario Club 500|2024-12-27|10|Cigar Page",
+  "AJ Fernandez|Dias de Gloria|2026-08-14|2|Cigar Page (Mystery Mixtos)",
+  "Alec Bradley|Black Market Toro|2026-07-04|5|Cigar Page",
+  "Alec Bradley|Project 40 Maduro Toro|2026-11-27|20|Cigar Page",
+  "Alec Bradley|Project 40 Robusto|2026-11-30|40|Cigar Page",
+  "Arturo Fuente|Hemingway Signature|2026-11-30|5|Best Cigar Prices",
+  "Arturo Fuente|Hemingway Classic|2026-11-30|5|Best Cigar Prices",
+  "Arturo Fuente|Cubanitos Natural(Tin, 10개입)|2026-11-30|10|Best Cigar Prices",
+  "Arturo Fuente|Cubanitos Maduro(Tin, 10개입)|2026-11-30|10|Best Cigar Prices",
+  "Ashton|VSG Sorcerer|2026-08-14|1|Cigar Page (Mystery Mixtos)",
+  "Cohiba|Siglo VI|2025-01-07||김묘련",
+  "CRA|CRA Sampler|2026-07-23|2|Cigar Page",
+  "Crowned Heads|Broadway Toro|2026-09-21|5|Cigar Page",
+  "Crowned Heads|CHC Serie E 5150|2026-07-04|2|Cigar Page (샘플러)",
+  "Crowned Heads|Juarez Willy Lee|2026-07-04|2|Cigar Page (샘플러)",
+  "Crowned Heads|Mil Dias Edmundo|2025-12-01|5|Cigar Page",
+  "Crowned Heads|Mil Dias Maduro Sublime|2026-07-04|2|Cigar Page (샘플러)",
+  "Cusano|M1 Robusto|2026-11-30|20|Best Cigar Prices",
+  "Cusano|P1 Robusto|2026-11-30|20|Best Cigar Prices",
+  "Davidoff|Aniversario Special R|2026-09-06||Coh Cigar",
+  "Davidoff|Robusto Intenso (L-E 2020)|UNKNOWN||최정현",
+  "Davidoff|Classic Dominican Maduro Primeros(Tin, 6개입)|2026-11-12|5|Cigar Page",
+  "Davidoff|Escurio Primeros (Tin, 6개입)|2026-11-12|1|Cigar Page",
+  "Davidoff|Winston Churchill Belicoso(Tin, 4개입)|2026-09-07|5|Cigar Page",
+  "Diamond Crown|Julius Caeser Corona|2026-01-02|20|Cigar Page",
+  "Drew Estate|Blackened Shade to Black S84 Toro|2025-10-10||Cigar Page (사은품)",
+  "Dunbarton|Mi Querida Triqui Traca No. 652|2026-08-14|1|Cigar Page (Mystery Mixtos)",
+  "E.P. Carrillo|Inch No.62|UNKNOWN||Cigar Page (과거 샘플러)",
+  "E.P. Carrillo|Pledge Sojourn Toro|2026-09-21|5|Cigar Page",
+  "E.P. Carrillo|Encore Encore Majestic|2026-09-21|5|Cigar Page",
+  "E.P. Carrillo|Encore Black Robusto|2024-12-27|10|Cigar Page",
+  "Ferio Tego|Timeless Panamericana Epicure|2026-08-14|1|Cigar Page (Mystery Mixtos)",
+  "Foundation Cigar|The Tabernacle Broadleaf Maduro Toro|2026-02-10|20|Cigar Page",
+  "God of Fire|By Carlito Double Double Corona|2025-01-23|10|Cigar Page",
+  "God of Fire|Serie Aniversario 56 (2017)|UNKNOWN||최정현",
+  "H. Upmann|180th Anniversary Churchill|2026-08-14|1|Cigar Page (Mystery Mixtos)",
+  "Illusione|ECCJ 20th|2025-04-17||진세현",
+  "Illusione|Singulare Seven Horns|2025-04-17||진세현",
+  "Joya de Nicaragua|Numero Uno L`Ambassador|2026-09-04||진세현",
+  "La Aurora|120th Anniversary Robusto|2026-08-14|1|Cigar Page (Mystery Mixtos)",
+  "La Aurora|Preferidos 1903 Broadleaf Toro|2026-09-04||Cigar Page (샘플러)",
+  "La Aurora|Preferidos 1903 Cameroon Toro|2026-09-04||Cigar Page (샘플러)",
+  "La Aurora|Preferidos 1903 Connecticut Toro|2026-09-04||Cigar Page (샘플러)",
+  "La Aurora|Preferidos 1903 Corojo Toro|2026-09-04||Cigar Page (샘플러)",
+  "La Aurora|Preferidos 1903 Ecuador Toro|2026-09-04||Cigar Page (샘플러)",
+  "La Aurora|Preferidos 1903 Maduro Toro|2026-09-04||Cigar Page (샘플러)",
+  "La Palina|Goldie Prominente|2024-12-29|10|Cigar Page",
+  "Liga Privada|H99 Robusto|2026-08-14|1|Cigar Page (Mystery Mixtos)",
+  "Liga Privada|No. 9 Coronets(Tin, 10개입)|2026-10-27|5|Cigar Page",
+  "Liga Privada|No.9 Toro|2025-12-01||진세현",
+  "Liga Privada|No.9 Corona Doble|2025-12-01||진세현",
+  "Liga Privada|T52 Coronets(Tin, 10개입)|2026-03-06|5|Cigar Page",
+  "Liga Privada|Aniversario|2025-12-01||진세현",
+  "Liga Privada|Unico Serie Ratzilla|2026-02-13|20|Cigar Page",
+  "Liga Privada|Unico Serie Feral Flying Pig|2026-02-10|10|Cigar Page",
+  "Montecristo|1935 Anniversary Edicion Nicaragua Diamante Toro|2026-09-21|4|Cigar Page",
+  "Montecristo|1935 Anniversary Edicion Nicaragua Toro|2026-08-14|5|Cigar Page",
+  "Nub|Cain 460 Habano|2026-07-04||Cigar Page (샘플러)",
+  "Nub|Cain 460 Maduro|2026-07-04||Cigar Page (샘플러)",
+  "Oliva|Connecticut Reserve Toro|2026-11-27|2|Cigar Page (샘플러)",
+  "Oliva|Serie G Belicoso|2026-11-27|2|Cigar Page (샘플러)",
+  "Oliva|Serie O Maduro Robusto|2026-11-27|2|Cigar Page (샘플러)",
+  "Oliva|Serie O Robusto|2026-11-27|2|Cigar Page (샘플러)",
+  "Oliva|Serie V Diadema|2025-01-08||Cigar Page (샘플러)",
+  "Oliva|Serie V Double Robusto|2025-01-08||Cigar Page (샘플러)",
+  "Oliva|Serie V Maduro Toro|2025-01-08||Cigar Page (샘플러)",
+  "Oliva|Serie V Melanio Churchill|2025-01-08||Cigar Page (샘플러)",
+  "Oliva|Serie V Melanio Maduro Double Toro|2025-01-08||Cigar Page (샘플러)",
+  "Oliva|Serie V Melanio Maduro Robusto|2025-01-08||Cigar Page (샘플러)",
+  "Oliva|Serie V Natural Senoritas(Tin, 10개입)|2026-11-30|5|Cigar Page",
+  "Oliva|Serie V Perfecto|2025-01-08||Cigar Page (샘플러)",
+  "Oliva|Serie V Torpedo|2026-11-27|2|Cigar Page (샘플러)",
+  "Padron|Padron 1964 Series Imperial Natural|2026-08-14|1|Cigar Page (Mystery Mixtos)",
+  "Plasencia|Alma Fuerte Sixto II Hexagono|2025-12-01||진세현",
+  "Plasencia|Cosecha 151 La Tradicion|2025-12-01|5|Cigar Page",
+  "Rocky Patel|15th Anniversary Tubo|2024-12-28|10|Cigar Page",
+  "Rocky Patel|20th Maduro Toro|2026-11-27|2|Cigar Page (샘플러)",
+  "Rocky Patel|Decade Robusto|2026-11-27|2|Cigar Page (샘플러)",
+  "Rocky Patel|Edge Corojo Toro|2025-12-01||Cigar Page (샘플러)",
+  "Rocky Patel|Grand Reserve Robusto|2025-12-01|5|Cigar Page",
+  "Rocky Patel|Number 6 Robusto|2026-11-27|2|Cigar Page (샘플러)",
+  "Rocky Patel|Special Edition BP Sixty|2026-11-27|2|Cigar Page (샘플러)",
+  "Rocky Patel|Sun Grown Toro|2026-11-27|2|Cigar Page (샘플러)",
+  "Rocky Patel|Tavicusa Sixty|2026-01-01||Coh Cigar",
+  "Rocky Patel|Year of the Snake LE 2025|2026-08-14|1|Cigar Page (Mystery Mixtos)",
+  "Trinidad|Espiritu Series No. 3 Toro|2026-08-14|2|Cigar Page (Dirty Dozen #1)",
+  "Warped|La Hacienda Gran Robusto|2026-08-14|1|Cigar Page (Mystery Mixtos)"
+];
+
+function jsonResponse(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+function mergeOk(obj) {
+  var out = { ok: true };
+  if (obj) {
+    for (var k in obj) {
+      if (Object.prototype.hasOwnProperty.call(obj, k)) {
+        out[k] = obj[k];
+      }
+    }
+  }
+  return out;
+}
+
+function doGet(e) {
+  try {
+    const p = (e && e.parameter) ? e.parameter : {};
+    if (p.token !== API_TOKEN) {
+      return jsonResponse({ ok: false, error: "Unauthorized" });
+    }
+    const action = p.action || "";
+    if (action === "ping") {
+      return jsonResponse({ ok: true, msg: "connected" });
+    }
+    if (action === "get_kv") {
+      return jsonResponse({ ok: true, data: readKV(p.key) });
+    }
+    if (action === "get_cigar_inv") {
+      return jsonResponse(mergeOk(readCigarInventory()));
+    }
+    if (action === "get_cigar_cashflow") {
+      return jsonResponse(mergeOk(readCigarCashflow()));
+    }
+    if (action === "get_cigar_customers") {
+      return jsonResponse(mergeOk(readCigarCustomers()));
+    }
+    if (action === "ingest_deposit") {
+      return jsonResponse(mergeOk(ingestDeposit(p)));
+    }
+    if (action === "ingest_book_sms") {
+      return jsonResponse(mergeOk(ingestBookSms(p)));
+    }
+    if (action === "ingest_cigar_order") {
+      return jsonResponse(mergeOk(ingestCigarOrder(p)));
+    }
+    if (action === "ingest_clipboard") {
+      return jsonResponse(mergeOk(ingestClipboard(p)));
+    }
+    if (action === "get_deposit_bundle") {
+      const year = Number(p.year) || new Date().getFullYear();
+      return jsonResponse(mergeOk(readDepositBundle(year)));
+    }
+    if (action === "get_deposit_quick") {
+      return jsonResponse(mergeOk(readDepositQuick()));
+    }
+    if (action === "get_books") {
+      return jsonResponse(mergeOk(readAcademyBooks()));
+    }
+    if (action === "get_tuition") {
+      const year = Number(p.year) || new Date().getFullYear();
+      return jsonResponse(mergeOk(readAcademyTuition(year)));
+    }
+    return jsonResponse({ ok: false, error: "Unknown action: " + action });
+  } catch (err) {
+    return jsonResponse({ ok: false, error: String(err) });
+  }
+}
+
+function doPost(e) {
+  try {
+    const raw = (e && e.postData && e.postData.contents) ? e.postData.contents : "{}";
+    const body = JSON.parse(raw);
+    if (body.token !== API_TOKEN) {
+      return jsonResponse({ ok: false, error: "Unauthorized" });
+    }
+    const action = body.action || "";
+
+    if (action === "set_kv") {
+      writeKV(body.key, body.data);
+      return jsonResponse({ ok: true, updatedAt: Date.now() });
+    }
+    if (action === "set_health") {
+      writeKV("health", body.data);
+      if (Array.isArray(body.dailyRows)) {
+        writeHealthSummary(body.dailyRows);
+      }
+      return jsonResponse({ ok: true, updatedAt: Date.now() });
+    }
+    if (action === "update_cigar_item") {
+      const updated = updateCigarItem(
+        body.brand,
+        body.name,
+        body.qty,
+        body.isIncoming,
+        body.lastPurchaseDate,
+        body.lastPurchaseQty,
+        body.source
+      );
+      return jsonResponse({ ok: updated, error: updated ? "" : "품목을 찾지 못했습니다." });
+    }
+    if (action === "seed_cigar_meta") {
+      const res = seedCigarMeta(Boolean(body.overwrite));
+      return jsonResponse(mergeOk(res));
+    }
+    if (action === "record_cigar_sale") {
+      return jsonResponse(mergeOk(recordCigarSale(body)));
+    }
+    if (action === "add_cigar_customer") {
+      return jsonResponse(mergeOk(addCigarCustomer(body)));
+    }
+    if (action === "ingest_deposit") {
+      return jsonResponse(mergeOk(ingestDeposit(body)));
+    }
+    if (action === "ingest_book_sms") {
+      return jsonResponse(mergeOk(ingestBookSms(body)));
+    }
+    if (action === "ingest_cigar_order") {
+      return jsonResponse(mergeOk(ingestCigarOrder(body)));
+    }
+    if (action === "ingest_clipboard") {
+      return jsonResponse(mergeOk(ingestClipboard(body)));
+    }
+    if (action === "sync_books") {
+      syncAcademyBooks(body.books || []);
+      if (Array.isArray(body.sales)) {
+        writeKV("book_sales", body.sales);
+      }
+      return jsonResponse({ ok: true, updatedAt: Date.now() });
+    }
+    if (action === "record_book_sale") {
+      return jsonResponse(mergeOk(recordBookSale(body)));
+    }
+    if (action === "undo_book_sale") {
+      return jsonResponse(mergeOk(undoBookSale(body)));
+    }
+    if (action === "update_tuition") {
+      const res = updateAcademyTuition(
+        Number(body.year) || new Date().getFullYear(),
+        Number(body.rowNum),
+        Number(body.month),
+        body.status,
+        body.note,
+        body.expectedName
+      );
+      return jsonResponse(res);
+    }
+    return jsonResponse({ ok: false, error: "Unknown action: " + action });
+  } catch (err) {
+    return jsonResponse({ ok: false, error: String(err) });
+  }
+}
+
+// -------------------- 통합_DB (Key-Value JSON 저장) --------------------
+function getOrCreateKvSheet() {
+  const ss = _openSheetCached(HEALTH_SHEET_ID);
+  let sh = ss.getSheetByName(KV_TAB_NAME);
+  if (!sh) {
+    sh = ss.insertSheet(KV_TAB_NAME);
+    sh.getRange(1, 1, 1, 3).setValues([["Key", "UpdatedAt", "Payload_1"]]);
+    sh.setFrozenRows(1);
+  }
+  return sh;
+}
+
+// 다음달(2027-01) 상품권 교환 초기 내역 (캘린더 통합_DB에 vouchers가 없을 때 1회 자동 주입)
+const INITIAL_VOUCHER_EXCHANGES = [
+  {
+    id: "v-202701-1",
+    month: "2027-01",
+    date: "2027-01-01",
+    time: "",
+    partner: "bay",
+    channel: "서산 엄마들의 모임",
+    ssgAmt: 0,
+    ssgMax: 0,
+    lotteAmt: 30,
+    status: "예정",
+    memo: "모바일 30만원 교환 (오전 시내/태안 이동길 교환 · 12/10 확인)"
+  },
+  {
+    id: "v-202701-2",
+    month: "2027-01",
+    date: "2027-01-01",
+    time: "",
+    partner: "뭐어래",
+    channel: "서산 엄마들의 모임",
+    ssgAmt: 40,
+    ssgMax: 50,
+    lotteAmt: 0,
+    status: "수량확정대기",
+    memo: "신세계 40~50장(40~50만원) 예상 · 롯데캐슬 교환 (12/10 확인)"
+  },
+  {
+    id: "v-202701-3",
+    month: "2027-01",
+    date: "2027-01-01",
+    time: "",
+    partner: "로시맘",
+    channel: "서산 엄마들의 모임",
+    ssgAmt: 80,
+    ssgMax: 80,
+    lotteAmt: 0,
+    status: "예정",
+    memo: "부부 합산 서산사랑 80만 → 가능하면 전액 신세계 80만 (또는 신세계 60 + 롯데 20 · 12/14 확인)"
+  },
+  {
+    id: "v-202701-4",
+    month: "2027-01",
+    date: "2027-01-01",
+    time: "",
+    partner: "서산사랑 롯데 교환",
+    channel: "문자",
+    ssgAmt: 60,
+    ssgMax: 60,
+    lotteAmt: 0,
+    status: "예정",
+    memo: "지류 준비 · 모바일+지류 50만 + 기존분 합산 총 60만원 신세계 지류 교환 확정"
+  },
+  {
+    id: "v-202701-5",
+    month: "2027-01",
+    date: "2027-01-01",
+    time: "15:00",
+    partner: "우상희 동생",
+    channel: "문자",
+    ssgAmt: 0,
+    ssgMax: 0,
+    lotteAmt: 30,
+    status: "연락필요",
+    memo: "매월 1일 가능 금액 확정 연락 · 12/1 롯데 30만 교환 (15시 이후 · 103동 지하1층)"
+  }
+];
+
+function readKV(key) {
+  const sh = getOrCreateKvSheet();
+  const lastRow = sh.getLastRow();
+  const lastCol = Math.max(3, sh.getLastColumn());
+  var parsed = null;
+  if (lastRow >= 2) {
+    const values = sh.getRange(2, 1, lastRow - 1, lastCol).getValues();
+    for (let i = 0; i < values.length; i++) {
+      if (String(values[i][0]) === String(key)) {
+        const joined = values[i].slice(2).map(function(v) { return String(v || ""); }).join("");
+        if (joined) {
+          parsed = JSON.parse(joined);
+        }
+        break;
+      }
+    }
+  }
+  if (String(key) === "calendar") {
+    if (parsed === null || typeof parsed !== "object") {
+      return { vouchers: INITIAL_VOUCHER_EXCHANGES };
+    }
+    if (parsed.vouchers === undefined) {
+      parsed.vouchers = INITIAL_VOUCHER_EXCHANGES;
+    }
+  }
+  return parsed;
+}
+
+function writeKV(key, data) {
+  const sh = getOrCreateKvSheet();
+  const str = JSON.stringify(data);
+  const chunks = [];
+  for (let i = 0; i < str.length; i += CHUNK_SIZE) {
+    chunks.push(str.slice(i, i + CHUNK_SIZE));
+  }
+  if (chunks.length === 0) chunks.push("");
+
+  const lastRow = sh.getLastRow();
+  let targetRow = -1;
+  if (lastRow >= 2) {
+    const keys = sh.getRange(2, 1, lastRow - 1, 1).getValues();
+    for (let i = 0; i < keys.length; i++) {
+      if (String(keys[i][0]) === String(key)) {
+        targetRow = i + 2;
+        break;
+      }
+    }
+  }
+  if (targetRow === -1) {
+    targetRow = Math.max(2, lastRow + 1);
+  }
+
+  const prevCols = Math.max(3, sh.getLastColumn());
+  const totalCols = Math.max(prevCols, 2 + chunks.length);
+  const rowVals = [String(key), new Date().toISOString()];
+  for (let c = 0; c < totalCols - 2; c++) {
+    rowVals.push(chunks[c] || "");
+  }
+  sh.getRange(targetRow, 1, 1, totalCols).setValues([rowVals]);
+}
+
+// -------------------- 건강 일간요약 탭 자동 기록 --------------------
+function writeHealthSummary(dailyRows) {
+  const ss = _openSheetCached(HEALTH_SHEET_ID);
+  let sh = ss.getSheetByName(HEALTH_SUMMARY_TAB);
+  if (!sh) {
+    sh = ss.insertSheet(HEALTH_SUMMARY_TAB);
+  }
+  sh.clearContents();
+  const header = ["날짜", "종합점수", "등급", "총수면(분)", "식사건수", "시가(개비)", "운동(분)", "메모"];
+  const rows = [header].concat(dailyRows);
+  sh.getRange(1, 1, rows.length, header.length).setValues(rows);
+  sh.setFrozenRows(1);
+}
+
+// -------------------- 서산시가하우스 '전체재고' 양방향 --------------------
+function isReddishColor(hex) {
+  if (!hex || typeof hex !== "string") return false;
+  const h = hex.toLowerCase().replace("#", "");
+  if (h.length !== 6) return false;
+  const r = parseInt(h.slice(0, 2), 16);
+  const g = parseInt(h.slice(2, 4), 16);
+  const b = parseInt(h.slice(4, 6), 16);
+  return (r >= 200 && g <= 215 && b <= 215 && (r - g) >= 25);
+}
+
+function _normCigarKey(brand, name) {
+  var b = String(brand || "").trim().toLowerCase().replace(/[`’‘]/g, "'").replace(/\s+/g, " ");
+  var n = String(name || "").trim().toLowerCase().replace(/[`’‘]/g, "'").replace(/\s+/g, " ");
+  return b + "|" + n;
+}
+
+function _buildInitialCigarMetaMap() {
+  var map = {};
+  for (var i = 0; i < INITIAL_CIGAR_META_LINES.length; i++) {
+    var parts = INITIAL_CIGAR_META_LINES[i].split("|");
+    if (parts.length < 5) continue;
+    var key = _normCigarKey(parts[0], parts[1]);
+    var qStr = String(parts[3] || "").trim();
+    var qVal = qStr !== "" ? (Number(qStr) || null) : null;
+    map[key] = {
+      lastPurchaseDate: String(parts[2] || "").trim(),
+      lastPurchaseQty: qVal,
+      source: String(parts[4] || "").trim()
+    };
+  }
+  return map;
+}
+
+function _formatSheetDateCell(val) {
+  if (val === null || val === undefined || val === "") return "";
+  if (Object.prototype.toString.call(val) === "[object Date]" && !isNaN(val.getTime())) {
+    return Utilities.formatDate(val, "Asia/Seoul", "yyyy-MM-dd");
+  }
+  var s = String(val).trim();
+  if (!s) return "";
+  if (s.toUpperCase() === "UNKNOWN") return "UNKNOWN";
+  var m = s.match(/^(\d{4})[-./](\d{1,2})[-./](\d{1,2})$/);
+  if (m) {
+    var mm = ("0" + m[2]).slice(-2);
+    var dd = ("0" + m[3]).slice(-2);
+    return m[1] + "-" + mm + "-" + dd;
+  }
+  return s;
+}
+
+function _getCigarMetaCols(sh, createIfMissing) {
+  var lastCol = Math.max(6, sh.getLastColumn());
+  var headerRow = sh.getRange(1, 1, 1, lastCol).getValues()[0];
+  var dateCol = -1;
+  var qtyCol = -1;
+  var sourceCol = -1;
+
+  for (var c = 0; c < headerRow.length; c++) {
+    var h = String(headerRow[c] || "").trim();
+    if (h === "최근입고일") dateCol = c + 1;
+    else if (h === "최근매입수량") qtyCol = c + 1;
+    else if (h === "매입처") sourceCol = c + 1;
+  }
+
+  var nextCol = lastCol + 1;
+  if (createIfMissing) {
+    if (dateCol === -1) {
+      dateCol = nextCol++;
+      sh.getRange(1, dateCol).setValue("최근입고일").setFontWeight("bold");
+    }
+    if (qtyCol === -1) {
+      qtyCol = nextCol++;
+      sh.getRange(1, qtyCol).setValue("최근매입수량").setFontWeight("bold");
+    }
+    if (sourceCol === -1) {
+      sourceCol = nextCol++;
+      sh.getRange(1, sourceCol).setValue("매입처").setFontWeight("bold");
+    }
+  }
+
+  return {
+    dateCol: dateCol,
+    qtyCol: qtyCol,
+    sourceCol: sourceCol,
+    hasAll: (dateCol !== -1 && qtyCol !== -1 && sourceCol !== -1)
+  };
+}
+
+function readCigarInventory() {
+  const ss = _openSheetCached(CIGAR_SHEET_ID);
+  const sh = ss.getSheetByName("전체재고");
+  if (!sh) throw new Error("'전체재고' 탭을 찾을 수 없습니다.");
+  const lastRow = sh.getLastRow();
+  const metaCols = _getCigarMetaCols(sh, false);
+  if (lastRow < 2) return { items: [], hasMetaCols: metaCols.hasAll };
+
+  const lastCol = Math.max(6, sh.getLastColumn());
+  const vals = sh.getRange(2, 1, lastRow - 1, lastCol).getValues();
+  const bgs  = sh.getRange(2, 6, lastRow - 1, 1).getBackgrounds();
+  const initMap = _buildInitialCigarMetaMap();
+  const items = [];
+
+  for (let i = 0; i < vals.length; i++) {
+    const brand = String(vals[i][0] || "").trim();
+    const name  = String(vals[i][1] || "").trim();
+    if (!brand && !name) continue;
+    if (brand.toLowerCase() === "brands") continue;
+    const strength = String(vals[i][2] || "").trim();
+    const size     = String(vals[i][3] || "").trim();
+    const price    = Number(String(vals[i][4] || "0").replace(/[^\d]/g, "")) || 0;
+    const stock    = Number(String(vals[i][5] || "0").replace(/[^\d-]/g, "")) || 0;
+    const isIncoming = isReddishColor(bgs[i][0]);
+
+    var sheetDate = (metaCols.dateCol !== -1 && metaCols.dateCol <= lastCol)
+      ? _formatSheetDateCell(vals[i][metaCols.dateCol - 1]) : "";
+    var sheetQtyRaw = (metaCols.qtyCol !== -1 && metaCols.qtyCol <= lastCol)
+      ? String(vals[i][metaCols.qtyCol - 1] === null || vals[i][metaCols.qtyCol - 1] === undefined ? "" : vals[i][metaCols.qtyCol - 1]).trim() : "";
+    var sheetQty = (sheetQtyRaw !== "" && /\d/.test(sheetQtyRaw))
+      ? (Number(sheetQtyRaw.replace(/[^\d]/g, "")) || null) : null;
+    var sheetSource = (metaCols.sourceCol !== -1 && metaCols.sourceCol <= lastCol)
+      ? String(vals[i][metaCols.sourceCol - 1] || "").trim() : "";
+
+    var fb = initMap[_normCigarKey(brand, name)] || null;
+    var metaFromDefault = false;
+
+    var finalDate = sheetDate;
+    if (!finalDate && fb && fb.lastPurchaseDate) {
+      finalDate = fb.lastPurchaseDate;
+      metaFromDefault = true;
+    }
+    var finalQty = sheetQty;
+    if (finalQty === null && fb && fb.lastPurchaseQty !== null) {
+      finalQty = fb.lastPurchaseQty;
+      metaFromDefault = true;
+    }
+    var finalSource = sheetSource;
+    if (!finalSource && fb && fb.source) {
+      finalSource = fb.source;
+      metaFromDefault = true;
+    }
+
+    items.push({
+      brand: brand,
+      name: name,
+      strength: strength,
+      size: size,
+      price: price,
+      stock: stock,
+      isIncoming: isIncoming,
+      lastPurchaseDate: finalDate,
+      lastPurchaseQty: finalQty,
+      source: finalSource,
+      metaFromDefault: metaFromDefault
+    });
+  }
+  return { items: items, hasMetaCols: metaCols.hasAll };
+}
+
+function updateCigarItem(brand, name, qty, isIncoming, lastPurchaseDate, lastPurchaseQty, source) {
+  const ss = _openSheetCached(CIGAR_SHEET_ID);
+  const sh = ss.getSheetByName("전체재고");
+  if (!sh) return false;
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return false;
+  const vals = sh.getRange(2, 1, lastRow - 1, 2).getValues();
+  const targetB = String(brand || "").trim();
+  const targetN = String(name || "").trim();
+  const targetKey = _normCigarKey(targetB, targetN);
+
+  var matchRow = -1;
+  for (let i = 0; i < vals.length; i++) {
+    const b = String(vals[i][0] || "").trim();
+    const n = String(vals[i][1] || "").trim();
+    if (b === targetB && n === targetN) {
+      matchRow = i + 2;
+      break;
+    }
+    if (matchRow === -1 && _normCigarKey(b, n) === targetKey) {
+      matchRow = i + 2;
+    }
+  }
+  if (matchRow === -1) return false;
+
+  const cell = sh.getRange(matchRow, 6);
+  if (qty !== undefined && qty !== null) {
+    cell.setValue(Math.max(0, Number(qty) || 0));
+  }
+  if (typeof isIncoming === "boolean") {
+    cell.setBackground(isIncoming ? "#f4cccc" : "#ffffff");
+  }
+
+  var hasMetaUpdate = (lastPurchaseDate !== undefined) || (lastPurchaseQty !== undefined) || (source !== undefined);
+  if (hasMetaUpdate) {
+    var metaCols = _getCigarMetaCols(sh, true);
+    if (lastPurchaseDate !== undefined) {
+      var dCell = sh.getRange(matchRow, metaCols.dateCol);
+      dCell.setNumberFormat("@");
+      dCell.setValue(String(lastPurchaseDate || "").trim());
+    }
+    if (lastPurchaseQty !== undefined) {
+      var qCell = sh.getRange(matchRow, metaCols.qtyCol);
+      if (lastPurchaseQty === null || lastPurchaseQty === "") {
+        qCell.setValue("");
+      } else {
+        qCell.setValue(Math.max(0, Number(lastPurchaseQty) || 0));
+      }
+    }
+    if (source !== undefined) {
+      sh.getRange(matchRow, metaCols.sourceCol).setValue(String(source || "").trim());
+    }
+  }
+  return true;
+}
+
+function seedCigarMeta(overwrite) {
+  const ss = _openSheetCached(CIGAR_SHEET_ID);
+  const sh = ss.getSheetByName("전체재고");
+  if (!sh) throw new Error("'전체재고' 탭을 찾을 수 없습니다.");
+  const lastRow = sh.getLastRow();
+  const metaCols = _getCigarMetaCols(sh, true);
+  if (lastRow < 2) return { updatedCount: 0, matchedCount: 0 };
+
+  const numRows = lastRow - 1;
+  const bnVals = sh.getRange(2, 1, numRows, 2).getValues();
+  const dateRange = sh.getRange(2, metaCols.dateCol, numRows, 1);
+  const qtyRange = sh.getRange(2, metaCols.qtyCol, numRows, 1);
+  const srcRange = sh.getRange(2, metaCols.sourceCol, numRows, 1);
+
+  const curDates = dateRange.getValues();
+  const curQtys = qtyRange.getValues();
+  const curSrcs = srcRange.getValues();
+  const initMap = _buildInitialCigarMetaMap();
+
+  var matchedCount = 0;
+  var updatedCount = 0;
+
+  for (var i = 0; i < numRows; i++) {
+    var key = _normCigarKey(bnVals[i][0], bnVals[i][1]);
+    var fb = initMap[key];
+    if (!fb) continue;
+    matchedCount++;
+
+    var rowChanged = false;
+    var existingDate = _formatSheetDateCell(curDates[i][0]);
+    if (fb.lastPurchaseDate && (overwrite || !existingDate)) {
+      curDates[i][0] = fb.lastPurchaseDate;
+      rowChanged = true;
+    } else {
+      curDates[i][0] = existingDate;
+    }
+
+    var existingQtyStr = String(curQtys[i][0] === null || curQtys[i][0] === undefined ? "" : curQtys[i][0]).trim();
+    if (fb.lastPurchaseQty !== null && (overwrite || !existingQtyStr)) {
+      curQtys[i][0] = fb.lastPurchaseQty;
+      rowChanged = true;
+    } else if (overwrite && fb.lastPurchaseQty === null) {
+      curQtys[i][0] = "";
+    }
+
+    var existingSrc = String(curSrcs[i][0] || "").trim();
+    if (fb.source && (overwrite || !existingSrc)) {
+      curSrcs[i][0] = fb.source;
+      rowChanged = true;
+    }
+
+    if (rowChanged) updatedCount++;
+  }
+
+  dateRange.setNumberFormat("@");
+  dateRange.setValues(curDates);
+  qtyRange.setValues(curQtys);
+  srcRange.setValues(curSrcs);
+
+  return { updatedCount: updatedCount, matchedCount: matchedCount };
+}
+
+// -------------------- 학원 시트 '책' 탭 양방향 (매출 합산 · 재고 행 즉시 삭제 · 수식 자동 복구) --------------------
+function _findBookSheetLayout(sh) {
+  var lastRow = Math.max(1, sh.getLastRow());
+  var lastCol = Math.min(sh.getMaxColumns(), Math.max(10, sh.getLastColumn()));
+  var rows = sh.getRange(1, 1, lastRow, lastCol).getValues();
+
+  var headerIdx = -1;
+  for (var i = 0; i < rows.length; i++) {
+    var line = rows[i].map(function(c) { return String(c || "").trim(); });
+    if (line.some(function(c) { return c.indexOf("번호") !== -1; }) &&
+        line.some(function(c) { return c.indexOf("교재명") !== -1; })) {
+      headerIdx = i;
+      break;
+    }
+  }
+  if (headerIdx === -1) throw new Error("학원 시트 '책' 탭에서 [번호]/[교재명] 헤더를 찾지 못했습니다.");
+
+  var buyCol = 2;
+  var sellCol = 3;
+  var monthHeaderRow = -1;
+  var monthRows = {};
+  var lastMonthRow = -1;
+
+  for (var r = 0; r < headerIdx; r++) {
+    var rowStrs = rows[r].map(function(c) { return String(c || "").trim(); });
+    if (monthHeaderRow === -1) {
+      var bIdx = rowStrs.indexOf("매입");
+      var sIdx = rowStrs.indexOf("매출");
+      if (bIdx !== -1 && sIdx !== -1) {
+        monthHeaderRow = r + 1;
+        buyCol = bIdx + 1;
+        sellCol = sIdx + 1;
+        continue;
+      }
+    }
+    var ym = _parseHeaderToYm(rows[r][0]);
+    if (!ym) {
+      var ymd = _parseDateToYmd(rows[r][0]);
+      if (ymd) ym = ymd.slice(0, 7);
+    }
+    if (ym) {
+      monthRows[ym] = r + 1;
+      lastMonthRow = r + 1;
+    }
+  }
+
+  var dataStartRow = headerIdx + 2;
+  var sumRow = -1;
+  for (var j = headerIdx + 1; j < rows.length; j++) {
+    var col0 = String(rows[j][0] || "").trim();
+    if (col0.indexOf("합계") !== -1) {
+      sumRow = j + 1;
+      break;
+    }
+  }
+  if (sumRow === -1) sumRow = lastRow + 1;
+
+  return {
+    rows: rows,
+    headerRow: headerIdx + 1,
+    dataStartRow: dataStartRow,
+    sumRow: sumRow,
+    monthHeaderRow: monthHeaderRow,
+    buyCol: buyCol,
+    sellCol: sellCol,
+    monthRows: monthRows,
+    lastMonthRow: lastMonthRow
+  };
+}
+
+function _refreshBookSummaryFormulas(sh) {
+  var lay = _findBookSheetLayout(sh);
+  var startR = lay.dataStartRow;
+  var endR = lay.sumRow - 1;
+  var count = Math.max(0, endR - startR + 1);
+
+  if (count > 0) {
+    var nums = [];
+    for (var i = 0; i < count; i++) nums.push([i + 1]);
+    sh.getRange(startR, 1, count, 1).setValues(nums);
+  }
+
+  var sr = lay.sumRow;
+  if (count > 0) {
+    sh.getRange(sr, 5).setFormula("=SUM(E" + startR + ":E" + endR + ")");
+    sh.getRange(sr, 7).setFormula("=SUM(G" + startR + ":G" + endR + ")");
+    sh.getRange(sr, 8).setFormula("=SUM(H" + startR + ":H" + endR + ")");
+  } else {
+    sh.getRange(sr, 5).setValue(0);
+    sh.getRange(sr, 7).setValue(0);
+    sh.getRange(sr, 8).setValue(0);
+  }
+
+  var topVals = sh.getRange(1, 1, lay.headerRow - 1, 8).getValues();
+  for (var r = 0; r < topVals.length; r++) {
+    var rowNum = r + 1;
+    var aLbl = String(topVals[r][0] || "").replace(/\s+/g, "");
+    var eLbl = String(topVals[r][4] || "").replace(/\s+/g, "").toUpperCase();
+    if (aLbl === "총재고수량") {
+      if (count > 0) sh.getRange(rowNum, 3).setFormula("=SUM(G" + startR + ":G" + endR + ")");
+      else sh.getRange(rowNum, 3).setValue(0);
+    } else if (aLbl === "총정가합계") {
+      if (count > 0) sh.getRange(rowNum, 3).setFormula("=SUM(E" + startR + ":E" + endR + ")");
+      else sh.getRange(rowNum, 3).setValue(0);
+    } else if (aLbl === "총산정가합계") {
+      if (count > 0) sh.getRange(rowNum, 3).setFormula("=SUM(H" + startR + ":H" + endR + ")");
+      else sh.getRange(rowNum, 3).setValue(0);
+    }
+    if (eLbl === "A급" || eLbl === "B급" || eLbl === "C급") {
+      var gChar = eLbl.charAt(0);
+      if (count > 0) {
+        sh.getRange(rowNum, 7).setFormula('=SUMIF($D$' + startR + ':$D$' + endR + ',"' + gChar + '",$G$' + startR + ':$G$' + endR + ')');
+        sh.getRange(rowNum, 8).setFormula('=SUMIF($D$' + startR + ':$D$' + endR + ',"' + gChar + '",$H$' + startR + ':$H$' + endR + ')');
+      } else {
+        sh.getRange(rowNum, 7).setValue(0);
+        sh.getRange(rowNum, 8).setValue(0);
+      }
+    }
+  }
+}
+
+function readAcademyBooks() {
+  const ss = _openSheetCached(ACADEMY_SHEET_ID);
+  const sh = ss.getSheetByName("책");
+  if (!sh) throw new Error("학원 시트에서 '책' 탭을 찾을 수 없습니다.");
+
+  const lay = _findBookSheetLayout(sh);
+  const rows = lay.rows;
+
+  const monthlyFlow = [];
+  var ymKeys = Object.keys(lay.monthRows).sort();
+  for (var m = 0; m < ymKeys.length; m++) {
+    var ym = ymKeys[m];
+    var mr = lay.monthRows[ym] - 1;
+    monthlyFlow.push({
+      month: ym,
+      buy: _parseMoneyCell(rows[mr][lay.buyCol - 1]),
+      sell: _parseMoneyCell(rows[mr][lay.sellCol - 1])
+    });
+  }
+
+  const books = [];
+  for (var i = lay.dataStartRow - 1; i < lay.sumRow - 1; i++) {
+    var r = rows[i];
+    var col0 = String(r[0] || "").trim();
+    var title = String(r[2] || "").trim();
+    if (col0.indexOf("합계") !== -1 || !title) continue;
+    var level = String(r[1] || "중등").trim();
+    var gRaw = String(r[3] || "B").trim().toUpperCase().charAt(0);
+    var grade = (gRaw === "A" || gRaw === "B" || gRaw === "C") ? gRaw : "B";
+    var listPrice = Number(String(r[4] || "0").replace(/[^\d]/g, "")) || 0;
+    var qty = Number(String(r[6] || "0").replace(/[^\d]/g, "")) || 0;
+    var note = String(r[8] || "").trim();
+    var targetStudent = (r.length >= 10) ? String(r[9] || "").trim() : "";
+    var id = Number(String(col0).replace(/[^\d]/g, "")) || (books.length + 1);
+    books.push({
+      id: id,
+      rowNum: i + 1,
+      level: level,
+      title: title,
+      grade: grade,
+      listPrice: listPrice,
+      qty: qty,
+      note: note,
+      targetStudent: targetStudent
+    });
+  }
+
+  const sales = readKV("book_sales") || [];
+  return { books: books, monthlyFlow: monthlyFlow, sales: sales };
+}
+
+function syncAcademyBooks(books) {
+  const ss = _openSheetCached(ACADEMY_SHEET_ID);
+  const sh = ss.getSheetByName("책");
+  if (!sh) throw new Error("'책' 탭을 찾을 수 없습니다.");
+
+  const lay = _findBookSheetLayout(sh);
+  const dataStartRow = lay.dataStartRow;
+  const sumRow = lay.sumRow;
+
+  const existingCount = Math.max(0, sumRow - dataStartRow);
+  const newCount = books.length;
+  if (newCount > existingCount) {
+    sh.insertRowsBefore(sumRow, newCount - existingCount);
+  } else if (newCount < existingCount && existingCount > 0) {
+    sh.deleteRows(dataStartRow + newCount, existingCount - newCount);
+  }
+
+  if (newCount > 0) {
+    var hasTargetCol = (lay.rows[lay.headerRow - 1] && lay.rows[lay.headerRow - 1].length >= 10 &&
+      String(lay.rows[lay.headerRow - 1][9] || "").indexOf("대상") !== -1);
+    const out = books.map(function(b, idx) {
+      var rNum = dataStartRow + idx;
+      var lp = Number(b.listPrice) || 0;
+      var q = Number(b.qty) || 0;
+      var g = String(b.grade || "B").trim().toUpperCase().charAt(0);
+      if (g !== "A" && g !== "B" && g !== "C") g = "B";
+      var rowOut = [
+        idx + 1,
+        b.level || "중등",
+        b.title || "",
+        g,
+        lp,
+        '=ROUND(E' + rNum + '*IF(D' + rNum + '="A",0.85,IF(D' + rNum + '="B",0.75,0.65)),0)',
+        q,
+        '=F' + rNum + '*G' + rNum,
+        b.note || ""
+      ];
+      if (hasTargetCol) rowOut.push(b.targetStudent || "");
+      return rowOut;
+    });
+    sh.getRange(dataStartRow, 1, newCount, hasTargetCol ? 10 : 9).setValues(out);
+    sh.getRange(dataStartRow, 5, newCount, 2).setNumberFormat('#,##0"원"');
+    sh.getRange(dataStartRow, 8, newCount, 1).setNumberFormat('#,##0"원"');
+  }
+  _refreshBookSummaryFormulas(sh);
+}
+
+function recordBookSale(body) {
+  const ss = _openSheetCached(ACADEMY_SHEET_ID);
+  const sh = ss.getSheetByName("책");
+  if (!sh) throw new Error("학원 시트에서 '책' 탭을 찾을 수 없습니다.");
+
+  var amount = Math.max(0, Math.round(Number(body.amount) || 0));
+  if (amount <= 0) throw new Error("교재 매출 금액은 0보다 커야 합니다.");
+
+  var saleDateStr = String(body.saleDate || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(saleDateStr)) {
+    saleDateStr = Utilities.formatDate(new Date(), "Asia/Seoul", "yyyy-MM-dd");
+  }
+  var targetYm = saleDateStr.slice(0, 7);
+  var student = String(body.student || "").trim();
+  var bookTitle = String(body.bookTitle || "").trim();
+  var bookGrade = String(body.bookGrade || "").trim().toUpperCase();
+  var bookId = Number(body.bookId || 0);
+  var removeFromInventory = (body.removeFromInventory !== false);
+  var requestId = String(body.requestId || "").trim();
+  var note = String(body.note || "").trim();
+
+  var lay = _findBookSheetLayout(sh);
+  var mRow = lay.monthRows[targetYm] || -1;
+  var newMonthSales = amount;
+  if (mRow !== -1) {
+    var curSales = _parseMoneyCell(sh.getRange(mRow, lay.sellCol).getValue());
+    newMonthSales = curSales + amount;
+    var sCell = sh.getRange(mRow, lay.sellCol);
+    sCell.setValue(newMonthSales);
+    sCell.setNumberFormat('#,##0"원"');
+  } else {
+    var insertAfter = lay.lastMonthRow !== -1 ? lay.lastMonthRow : (lay.monthHeaderRow !== -1 ? lay.monthHeaderRow : 1);
+    sh.insertRowAfter(insertAfter);
+    mRow = insertAfter + 1;
+    var ymParts = targetYm.split("-");
+    var dtCell = sh.getRange(mRow, 1);
+    dtCell.setValue(new Date(Number(ymParts[0]), Number(ymParts[1]) - 1, 1));
+    dtCell.setNumberFormat("yyyy-mm");
+    var buyCell = sh.getRange(mRow, lay.buyCol);
+    buyCell.setValue(0);
+    buyCell.setNumberFormat('#,##0"원"');
+    var sellCell = sh.getRange(mRow, lay.sellCol);
+    sellCell.setValue(amount);
+    sellCell.setNumberFormat('#,##0"원"');
+  }
+
+  var inventoryAction = "none";
+  var removedBook = null;
+  if (removeFromInventory && (bookTitle || bookId > 0)) {
+    lay = _findBookSheetLayout(sh);
+    var tTitleNorm = _normMatchStr(bookTitle).toLowerCase();
+    var targetRow = -1;
+    var fallbackRow = -1;
+
+    for (var i = lay.dataStartRow - 1; i < lay.sumRow - 1; i++) {
+      var r = lay.rows[i];
+      var rId = Number(String(r[0] || "").replace(/[^\d]/g, "")) || 0;
+      var rTitle = String(r[2] || "").trim();
+      var rGrade = String(r[3] || "").trim().toUpperCase().charAt(0);
+      if (!rTitle) continue;
+
+      if (tTitleNorm && _normMatchStr(rTitle).toLowerCase() === tTitleNorm) {
+        if (!bookGrade || rGrade === bookGrade) {
+          targetRow = i + 1;
+          break;
+        }
+        if (fallbackRow === -1) fallbackRow = i + 1;
+      } else if (bookId > 0 && rId === bookId && fallbackRow === -1) {
+        fallbackRow = i + 1;
+      }
+    }
+    if (targetRow === -1) targetRow = fallbackRow;
+
+    if (targetRow !== -1) {
+      var rowArr = lay.rows[targetRow - 1];
+      var curQty = Number(String(rowArr[6] || "1").replace(/[^\d]/g, "")) || 1;
+      removedBook = {
+        level: String(rowArr[1] || "중등").trim(),
+        title: String(rowArr[2] || "").trim(),
+        grade: String(rowArr[3] || "B").trim().toUpperCase().charAt(0),
+        listPrice: Number(String(rowArr[4] || "0").replace(/[^\d]/g, "")) || 0,
+        qty: 1,
+        note: String(rowArr[8] || "").trim(),
+        targetStudent: (rowArr.length >= 10) ? String(rowArr[9] || "").trim() : ""
+      };
+      if (curQty > 1) {
+        sh.getRange(targetRow, 7).setValue(curQty - 1);
+        inventoryAction = "decremented";
+      } else {
+        sh.deleteRow(targetRow);
+        inventoryAction = "deleted";
+      }
+      _refreshBookSummaryFormulas(sh);
+    }
+  }
+
+  var sales = readKV("book_sales");
+  if (!Array.isArray(sales)) sales = [];
+  sales.unshift({
+    date: saleDateStr,
+    month: targetYm,
+    student: student,
+    title: removedBook ? removedBook.title : bookTitle,
+    grade: removedBook ? removedBook.grade : bookGrade,
+    amount: amount,
+    inventoryAction: inventoryAction,
+    note: note
+  });
+  if (sales.length > 300) sales = sales.slice(0, 300);
+  writeKV("book_sales", sales);
+
+  var completedRequestId = "";
+  var reqs = readKV("book_requests");
+  if (Array.isArray(reqs) && reqs.length > 0) {
+    var reqIdxToComplete = -1;
+    if (requestId) {
+      for (var q = 0; q < reqs.length; q++) {
+        if (reqs[q] && String(reqs[q].id) === requestId) {
+          reqIdxToComplete = q;
+          break;
+        }
+      }
+    }
+    // requestId가 없거나 못 찾았을 때도 학생명·교재명·금액으로 대기 중인 예약 자동 완료 처리
+    if (reqIdxToComplete === -1) {
+      var stuBase = _normMatchStr(String(student || "").replace(/\([^)]*\)/g, ""));
+      var effTitleNorm = _normMatchStr(removedBook ? removedBook.title : bookTitle).toLowerCase();
+      var effGrade = String(removedBook ? removedBook.grade : bookGrade || "").trim().toUpperCase().charAt(0);
+      var bestScore = 0;
+      var bestIdx = -1;
+      var tied = false;
+
+      for (var q2 = 0; q2 < reqs.length; q2++) {
+        var rq = reqs[q2];
+        if (!rq || rq.status !== "waiting") continue;
+        var rqStu = _normMatchStr(String(rq.studentName || "").replace(/\([^)]*\)/g, ""));
+        var rqTitle = _normMatchStr(rq.matchedBookTitle || "").toLowerCase();
+        var rqGrade = String(rq.matchedBookGrade || "").trim().toUpperCase().charAt(0);
+        var rqAmt = Number(rq.amount || 0);
+
+        var sameStu = Boolean(stuBase && rqStu && stuBase === rqStu);
+        var sameTitle = Boolean(effTitleNorm && rqTitle && effTitleNorm === rqTitle && (!effGrade || !rqGrade || effGrade === rqGrade));
+        var sameAmtExact = (rqAmt > 0 && rqAmt === amount);
+        var sameAmtClose = (rqAmt > 0 && (_isTruncatedBookPrice(rqAmt, amount) || _isTruncatedBookPrice(amount, rqAmt) || Math.abs(rqAmt - amount) <= 1000));
+
+        var sc = 0;
+        if (sameStu && sameTitle) sc = 100;
+        else if (sameStu && sameAmtExact) sc = 95;
+        else if (sameStu && sameAmtClose) sc = 85;
+        else if (!stuBase && sameTitle && sameAmtExact) sc = 90;
+        else if (sameTitle && sameAmtExact) sc = 88;
+        else if (sameStu) sc = 70;
+        else if (sameAmtExact && !stuBase) sc = 65;
+
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestIdx = q2;
+          tied = false;
+        } else if (sc > 0 && sc === bestScore) {
+          tied = true;
+        }
+      }
+      if (bestIdx !== -1 && bestScore >= 70 && (!tied || bestScore >= 95)) {
+        reqIdxToComplete = bestIdx;
+      } else if (bestIdx !== -1 && bestScore >= 65 && !tied) {
+        reqIdxToComplete = bestIdx;
+      }
+    }
+    if (reqIdxToComplete !== -1) {
+      reqs[reqIdxToComplete].status = "completed";
+      reqs[reqIdxToComplete].completedAt = Utilities.formatDate(new Date(), "Asia/Seoul", "yyyy-MM-dd HH:mm");
+      completedRequestId = String(reqs[reqIdxToComplete].id || "");
+      writeKV("book_requests", reqs);
+    }
+  }
+
+  return {
+    month: targetYm,
+    addedAmount: amount,
+    newMonthSales: newMonthSales,
+    inventoryAction: inventoryAction,
+    removedBook: removedBook,
+    completedRequestId: completedRequestId
+  };
+}
+
+function undoBookSale(body) {
+  const ss = _openSheetCached(ACADEMY_SHEET_ID);
+  const sh = ss.getSheetByName("책");
+  if (!sh) throw new Error("학원 시트에서 '책' 탭을 찾을 수 없습니다.");
+
+  var amount = Math.max(0, Math.round(Number(body.amount) || 0));
+  var saleDateStr = String(body.saleDate || "").trim();
+  var targetYm = /^\d{4}-\d{2}/.test(saleDateStr)
+    ? saleDateStr.slice(0, 7)
+    : Utilities.formatDate(new Date(), "Asia/Seoul", "yyyy-MM");
+  var restoreBook = (body.restoreBook && typeof body.restoreBook === "object") ? body.restoreBook : null;
+  var requestId = String(body.requestId || "").trim();
+
+  var lay = _findBookSheetLayout(sh);
+  var mRow = lay.monthRows[targetYm] || -1;
+  if (mRow !== -1 && amount > 0) {
+    var curSales = _parseMoneyCell(sh.getRange(mRow, lay.sellCol).getValue());
+    sh.getRange(mRow, lay.sellCol).setValue(Math.max(0, curSales - amount));
+  }
+
+  if (restoreBook && restoreBook.title) {
+    lay = _findBookSheetLayout(sh);
+    var rTitleNorm = _normMatchStr(restoreBook.title).toLowerCase();
+    var rGrade = String(restoreBook.grade || "B").trim().toUpperCase().charAt(0);
+    var existingRow = -1;
+    for (var i = lay.dataStartRow - 1; i < lay.sumRow - 1; i++) {
+      var r = lay.rows[i];
+      if (_normMatchStr(r[2]).toLowerCase() === rTitleNorm &&
+          String(r[3] || "").trim().toUpperCase().charAt(0) === rGrade) {
+        existingRow = i + 1;
+        break;
+      }
+    }
+    if (existingRow !== -1) {
+      var curQty = Number(String(lay.rows[existingRow - 1][6] || "0").replace(/[^\d]/g, "")) || 0;
+      sh.getRange(existingRow, 7).setValue(curQty + 1);
+    } else {
+      var insRow = lay.sumRow;
+      sh.insertRowBefore(insRow);
+      var lp = Number(restoreBook.listPrice) || 0;
+      var hasTargetColU = (lay.rows[lay.headerRow - 1] && lay.rows[lay.headerRow - 1].length >= 10 &&
+        String(lay.rows[lay.headerRow - 1][9] || "").indexOf("대상") !== -1);
+      var rowArrU = [
+        Math.max(1, insRow - lay.dataStartRow + 1),
+        restoreBook.level || "중등",
+        restoreBook.title,
+        rGrade,
+        lp,
+        '=ROUND(E' + insRow + '*IF(D' + insRow + '="A",0.85,IF(D' + insRow + '="B",0.75,0.65)),0)',
+        1,
+        '=F' + insRow + '*G' + insRow,
+        restoreBook.note || ""
+      ];
+      if (hasTargetColU) rowArrU.push(restoreBook.targetStudent || "");
+      sh.getRange(insRow, 1, 1, rowArrU.length).setValues([rowArrU]);
+      sh.getRange(insRow, 5, 1, 2).setNumberFormat('#,##0"원"');
+      sh.getRange(insRow, 8, 1, 1).setNumberFormat('#,##0"원"');
+    }
+    _refreshBookSummaryFormulas(sh);
+  }
+
+  if (requestId) {
+    var reqs = readKV("book_requests");
+    if (Array.isArray(reqs)) {
+      for (var q = 0; q < reqs.length; q++) {
+        if (reqs[q] && String(reqs[q].id) === requestId) {
+          reqs[q].status = "waiting";
+          break;
+        }
+      }
+      writeKV("book_requests", reqs);
+    }
+  }
+
+  return { undone: true, month: targetYm, amount: amount };
+}
+
+// -------------------- 학원 시트 '납부내역(YYYY)' 양방향 --------------------
+const TUITION_SUB_LABELS = ["과학", "물리", "화학", "생명", "영어", "국어", "특강", "보충"];
+
+function _findTuitionMonthCols(headerRow) {
+  const map = {};
+  for (let c = 0; c < headerRow.length; c++) {
+    const cell = String(headerRow[c] || "").trim();
+    const m = cell.match(/^(\d{1,2})\s*월$/);
+    if (m) {
+      const num = Number(m[1]);
+      if (num >= 1 && num <= 12) {
+        map[num] = c + 1;
+      }
+    }
+  }
+  return map;
+}
+
+function readAcademyTuition(year) {
+  const ss = _openSheetCached(ACADEMY_SHEET_ID);
+  const sheetName = "납부내역(" + year + ")";
+  const sh = ss.getSheetByName(sheetName);
+  if (!sh) {
+    return { year: year, sheetName: sheetName, exists: false, items: [] };
+  }
+  const lastRow = sh.getLastRow();
+  const lastCol = sh.getLastColumn();
+  if (lastRow < 2 || lastCol < 2) {
+    return { year: year, sheetName: sheetName, exists: true, items: [] };
+  }
+
+  const range = sh.getRange(1, 1, lastRow, lastCol);
+  const vals = range.getValues();
+  const cellNotes = range.getNotes();
+  const monthCols = _findTuitionMonthCols(vals[0]);
+
+  const items = [];
+  let lastGrade = "";
+  let lastRealStudent = "";
+
+  for (let i = 1; i < vals.length; i++) {
+    const gRaw = String(vals[i][0] || "").trim();
+    if (gRaw) lastGrade = gRaw;
+
+    const rawName = String(vals[i][1] || "").trim();
+    if (!rawName) continue;
+
+    let displayName = rawName;
+    if (TUITION_SUB_LABELS.indexOf(rawName) !== -1 && lastRealStudent) {
+      displayName = lastRealStudent + " (" + rawName + ")";
+    } else {
+      lastRealStudent = rawName;
+    }
+
+    const amount = Number(String(vals[i][2] || "0").replace(/[^\d]/g, "")) || 0;
+    const dueRaw = String(vals[i][3] || "").trim();
+    const dm = dueRaw.match(/(\d{1,2})/);
+    let dueDay = null;
+    if (dm) {
+      const dNum = Number(dm[1]);
+      if (dNum >= 1 && dNum <= 31) dueDay = dNum;
+    }
+
+    const statuses = {};
+    const notes = {};
+    for (let m = 1; m <= 12; m++) {
+      const col1 = monthCols[m];
+      if (!col1 || col1 > lastCol) continue;
+      const stVal = String(vals[i][col1 - 1] || "").trim().toUpperCase();
+      statuses[String(m)] = stVal;
+      const nt = String(cellNotes[i][col1 - 1] || "").trim();
+      if (nt) notes[String(m)] = nt;
+    }
+
+    items.push({
+      rowNum: i + 1,
+      grade: lastGrade,
+      rawName: rawName,
+      name: displayName,
+      amount: amount,
+      dueDay: dueDay,
+      statuses: statuses,
+      notes: notes
+    });
+  }
+
+  return { year: year, sheetName: sheetName, exists: true, items: items };
+}
+
+function updateAcademyTuition(year, rowNum, month, status, note, expectedName) {
+  const ss = _openSheetCached(ACADEMY_SHEET_ID);
+  const sheetName = "납부내역(" + year + ")";
+  const sh = ss.getSheetByName(sheetName);
+  if (!sh) {
+    return { ok: false, error: "'" + sheetName + "' 탭을 찾을 수 없습니다." };
+  }
+  const lastRow = sh.getLastRow();
+  const lastCol = sh.getLastColumn();
+  if (!rowNum || rowNum < 2 || rowNum > lastRow || lastCol < 2) {
+    return { ok: false, error: "유효하지 않은 행 번호입니다: " + rowNum };
+  }
+
+  const headerRow = sh.getRange(1, 1, 1, lastCol).getValues()[0];
+  const monthCols = _findTuitionMonthCols(headerRow);
+  const col1 = monthCols[Number(month)];
+  if (!col1) {
+    return { ok: false, error: month + "월 컬럼을 찾지 못했습니다." };
+  }
+
+  if (expectedName) {
+    const actualRaw = String(sh.getRange(rowNum, 2).getValue() || "").trim();
+    if (actualRaw !== String(expectedName).trim()) {
+      return {
+        ok: false,
+        error: "시트 행이 변경되었습니다 (예상: " + expectedName + ", 실제: " + actualRaw + "). 새로고침 후 다시 시도해 주세요."
+      };
+    }
+  }
+
+  const normStatus = String(status || "").trim().toUpperCase();
+  if (normStatus !== "" && normStatus !== "Y" && normStatus !== "X") {
+    return { ok: false, error: "허용되지 않은 상태 값입니다: " + normStatus };
+  }
+
+  const cell = sh.getRange(rowNum, col1);
+  cell.setValue(normStatus);
+
+  const cleanNote = String(note || "").trim();
+  if (normStatus === "X" && cleanNote) {
+    cell.setNote(cleanNote);
+  } else {
+    cell.clearNote();
+  }
+
+  return { ok: true, year: year, rowNum: rowNum, month: Number(month), status: normStatus, note: cleanNote };
+}
+
+// -------------------- 시가샵 시트 ('매출' · '매입' 탭) 실시간 연동 --------------------
+function _parseMoneyCell(val) {
+  if (val === null || val === undefined || val === "") return 0;
+  if (typeof val === "number" && !isNaN(val)) return Math.round(val);
+  var cleaned = String(val).replace(/[^\d.-]/g, "");
+  var n = Number(cleaned);
+  return isNaN(n) ? 0 : Math.round(n);
+}
+
+function _parseDateToYmd(val) {
+  if (val === null || val === undefined || val === "") return "";
+  if (Object.prototype.toString.call(val) === "[object Date]" && !isNaN(val.getTime())) {
+    return Utilities.formatDate(val, "Asia/Seoul", "yyyy-MM-dd");
+  }
+  var s = String(val).trim();
+  var m = s.match(/^(\d{4})\s*[-./]\s*(\d{1,2})\s*[-./]\s*(\d{1,2})\.?$/);
+  if (m) {
+    return m[1] + "-" + ("0" + m[2]).slice(-2) + "-" + ("0" + m[3]).slice(-2);
+  }
+  return "";
+}
+
+function _parseHeaderToYm(val) {
+  if (val === null || val === undefined || val === "") return "";
+  if (Object.prototype.toString.call(val) === "[object Date]" && !isNaN(val.getTime())) {
+    return Utilities.formatDate(val, "Asia/Seoul", "yyyy-MM");
+  }
+  var s = String(val).trim();
+  var m = s.match(/^(\d{4})\s*[-./]\s*(\d{1,2})$/);
+  if (m) {
+    return m[1] + "-" + ("0" + m[2]).slice(-2);
+  }
+  return "";
+}
+
+function readCigarCashflow() {
+  if (typeof CIGAR_SALES_SHEET_ID === "undefined" ||
+      !CIGAR_SALES_SHEET_ID ||
+      CIGAR_SALES_SHEET_ID.indexOf("여기에_") !== -1) {
+    return { configured: false, error: "CIGAR_SALES_SHEET_ID가 설정되지 않았습니다." };
+  }
+
+  const ss = _openSheetCached(CIGAR_SALES_SHEET_ID);
+  const revByYm = {};
+  const purByYm = {};
+  const recentSales = [];
+  const recentPurchases = [];
+
+  const shRev = ss.getSheetByName("매출");
+  if (!shRev) throw new Error("'시가샵' 시트에서 '매출' 탭을 찾을 수 없습니다.");
+
+  const revLastRow = shRev.getLastRow();
+  const revLastCol = shRev.getLastColumn();
+  if (revLastRow >= 2 && revLastCol >= 2) {
+    const top2 = shRev.getRange(1, 1, 2, revLastCol).getValues();
+    for (var c = 0; c < revLastCol; c++) {
+      var ymHdr = _parseHeaderToYm(top2[0][c]);
+      if (ymHdr) {
+        revByYm[ymHdr] = _parseMoneyCell(top2[1][c]);
+      }
+    }
+
+    const dailyCols = Math.min(4, revLastCol);
+    const dailyVals = shRev.getRange(2, 1, revLastRow - 1, dailyCols).getValues();
+    const dailyRevByYm = {};
+    for (var i = 0; i < dailyVals.length; i++) {
+      var pairs = [[0, 1], [2, 3]];
+      for (var p = 0; p < pairs.length; p++) {
+        var dc = pairs[p][0];
+        var ac = pairs[p][1];
+        if (ac >= dailyCols) continue;
+        var ymd = _parseDateToYmd(dailyVals[i][dc]);
+        var amt = _parseMoneyCell(dailyVals[i][ac]);
+        if (ymd && amt > 0) {
+          var ym = ymd.slice(0, 7);
+          dailyRevByYm[ym] = (dailyRevByYm[ym] || 0) + amt;
+          recentSales.push({ date: ymd, amount: amt });
+        }
+      }
+    }
+    for (var dYm in dailyRevByYm) {
+      if (Object.prototype.hasOwnProperty.call(dailyRevByYm, dYm) && revByYm[dYm] === undefined) {
+        revByYm[dYm] = dailyRevByYm[dYm];
+      }
+    }
+  }
+
+  const shPur = ss.getSheetByName("매입");
+  if (!shPur) throw new Error("'시가샵' 시트에서 '매입' 탭을 찾을 수 없습니다.");
+
+  const purLastRow = shPur.getLastRow();
+  const purLastCol = Math.min(4, Math.max(2, shPur.getLastColumn()));
+  if (purLastRow >= 2) {
+    const purVals = shPur.getRange(2, 1, purLastRow - 1, purLastCol).getValues();
+    for (var r = 0; r < purVals.length; r++) {
+      var pYmd = _parseDateToYmd(purVals[r][0]);
+      var pAmt = _parseMoneyCell(purVals[r][1]);
+      if (!pYmd && pAmt === 0) continue;
+      if (pYmd) {
+        var pYm = pYmd.slice(0, 7);
+        purByYm[pYm] = (purByYm[pYm] || 0) + pAmt;
+        recentPurchases.push({
+          date: pYmd,
+          amount: pAmt,
+          vendor: purLastCol >= 3 ? String(purVals[r][2] || "").trim() : "",
+          note: purLastCol >= 4 ? String(purVals[r][3] || "").trim() : ""
+        });
+      }
+    }
+  }
+
+  var allYms = [];
+  for (var k1 in revByYm) {
+    if (Object.prototype.hasOwnProperty.call(revByYm, k1)) allYms.push(k1);
+  }
+  for (var k2 in purByYm) {
+    if (Object.prototype.hasOwnProperty.call(purByYm, k2) && allYms.indexOf(k2) === -1) allYms.push(k2);
+  }
+  allYms.sort();
+
+  var continuousYms = [];
+  if (allYms.length > 0) {
+    var sParts = allYms[0].split("-");
+    var eParts = allYms[allYms.length - 1].split("-");
+    var cy = Number(sParts[0]), cm = Number(sParts[1]);
+    var ey = Number(eParts[0]), em = Number(eParts[1]);
+    while (cy < ey || (cy === ey && cm <= em)) {
+      continuousYms.push(cy + "-" + ("0" + cm).slice(-2));
+      cm++;
+      if (cm > 12) { cm = 1; cy++; }
+    }
+  }
+
+  var curYear = Number(Utilities.formatDate(new Date(), "Asia/Seoul", "yyyy"));
+  var totalRev = 0, totalPur = 0, ytdRev = 0, ytdPur = 0;
+  var months = [], revSeries = [], purSeries = [], cumSeries = [];
+  var yearlyMap = {};
+  var runningCum = 0;
+
+  for (var idx = 0; idx < continuousYms.length; idx++) {
+    var ymKey = continuousYms[idx];
+    var yrStr = ymKey.slice(0, 4);
+    var rVal = revByYm[ymKey] || 0;
+    var pVal = purByYm[ymKey] || 0;
+    runningCum += (rVal - pVal);
+
+    totalRev += rVal;
+    totalPur += pVal;
+    if (Number(yrStr) === curYear) {
+      ytdRev += rVal;
+      ytdPur += pVal;
+    }
+
+    if (!yearlyMap[yrStr]) yearlyMap[yrStr] = { year: yrStr, rev: 0, pur: 0 };
+    yearlyMap[yrStr].rev += rVal;
+    yearlyMap[yrStr].pur += pVal;
+
+    months.push(ymKey.slice(2));
+    revSeries.push(rVal);
+    purSeries.push(pVal);
+    cumSeries.push(runningCum);
+  }
+
+  var monthly2026 = [];
+  for (var m26 = 1; m26 <= 12; m26++) {
+    var k26 = "2026-" + ("0" + m26).slice(-2);
+    monthly2026.push(revByYm[k26] || 0);
+  }
+
+  var yearlySummary = Object.keys(yearlyMap).sort().map(function(yr) { return yearlyMap[yr]; });
+
+  recentSales.sort(function(a, b) { return a.date < b.date ? 1 : (a.date > b.date ? -1 : 0); });
+  recentPurchases.sort(function(a, b) { return a.date < b.date ? 1 : (a.date > b.date ? -1 : 0); });
+
+  return {
+    configured: true,
+    currentYear: curYear,
+    totalRev: totalRev,
+    ytdRev: ytdRev,
+    totalPur: totalPur,
+    ytdPur: ytdPur,
+    months: months,
+    revSeries: revSeries,
+    purSeries: purSeries,
+    cumSeries: cumSeries,
+    monthly2026: monthly2026,
+    yearlySummary: yearlySummary,
+    recentSales: recentSales.slice(0, 20),
+    recentPurchases: recentPurchases.slice(0, 20),
+    syncedAt: Utilities.formatDate(new Date(), "Asia/Seoul", "yyyy-MM-dd HH:mm")
+  };
+}
+
+// -------------------- 시가샵 시트 '손님' 조회 · '매출/재고/손님' 일괄 반영 --------------------
+function _normPhoneDigits(raw) {
+  var d = String(raw || "").replace(/[^\d]/g, "");
+  if (d.length === 10 && d.indexOf("10") === 0) {
+    d = "0" + d;
+  }
+  return d;
+}
+
+function _normCustName(raw) {
+  return String(raw || "").replace(/\s+/g, "").trim();
+}
+
+function readCigarCustomers() {
+  if (typeof CIGAR_SALES_SHEET_ID === "undefined" ||
+      !CIGAR_SALES_SHEET_ID ||
+      CIGAR_SALES_SHEET_ID.indexOf("여기에_") !== -1) {
+    return { configured: false, error: "CIGAR_SALES_SHEET_ID가 설정되지 않았습니다." };
+  }
+
+  const ss = _openSheetCached(CIGAR_SALES_SHEET_ID);
+  const sh = ss.getSheetByName("손님");
+  if (!sh) throw new Error("'시가샵' 시트에서 '손님' 탭을 찾을 수 없습니다.");
+
+  const lastRow = sh.getLastRow();
+  const lastCol = Math.max(4, sh.getLastColumn());
+  if (lastRow < 2) {
+    return { configured: true, customers: [] };
+  }
+
+  const range = sh.getRange(2, 1, lastRow - 1, lastCol);
+  const vals = range.getValues();
+  const notes = range.getNotes();
+  const customers = [];
+
+  for (var i = 0; i < vals.length; i++) {
+    var name = String(vals[i][0] || "").trim();
+    var phone = _normPhoneDigits(vals[i][1]);
+    if (!name && !phone) continue;
+
+    var purchases = [];
+    var sumAmt = 0;
+    for (var c = 3; c < lastCol; c++) {
+      var amt = _parseMoneyCell(vals[i][c]);
+      var nt = String(notes[i][c] || "").trim();
+      if (amt !== 0 || nt) {
+        purchases.push({ col: c + 1, amount: amt, note: nt });
+        sumAmt += amt;
+      }
+    }
+    var colCTotal = _parseMoneyCell(vals[i][2]);
+    var finalTotal = sumAmt > 0 ? sumAmt : colCTotal;
+
+    customers.push({
+      rowNum: i + 2,
+      name: name,
+      phone: phone,
+      total: finalTotal,
+      visitCount: purchases.length,
+      purchases: purchases
+    });
+  }
+
+  return { configured: true, customers: customers };
+}
+
+function _writeCustomerPurchaseRow(shCust, customerObj, amount, summaryNote) {
+  var name = String((customerObj && customerObj.name) || "").trim();
+  var phone = _normPhoneDigits(customerObj && customerObj.phone);
+  if (!name || !phone) {
+    return { updated: false, reason: "고객 성함 또는 연락처 누락" };
+  }
+
+  var lastRow = Math.max(2, shCust.getLastRow());
+  var abVals = shCust.getRange(2, 1, lastRow - 1, 2).getValues();
+  var targetRow = -1;
+  var reqMode = String((customerObj && customerObj.mode) || "").trim();
+  var reqRow = Number(customerObj && customerObj.rowNum) || 0;
+
+  if (reqMode === "existing" && reqRow >= 2 && reqRow <= lastRow) {
+    var rIdx = reqRow - 2;
+    if (_normPhoneDigits(abVals[rIdx][1]) === phone || _normCustName(abVals[rIdx][0]) === _normCustName(name)) {
+      targetRow = reqRow;
+    }
+  }
+  if (targetRow === -1 && reqMode !== "new") {
+    for (var i = 0; i < abVals.length; i++) {
+      var rn = _normCustName(abVals[i][0]);
+      var rp = _normPhoneDigits(abVals[i][1]);
+      if (rn === _normCustName(name) && rp === phone) {
+        targetRow = i + 2;
+        break;
+      }
+    }
+  }
+
+  if (targetRow !== -1) {
+    var maxCols = shCust.getMaxColumns();
+    var rowVals = shCust.getRange(targetRow, 4, 1, Math.max(1, maxCols - 3)).getValues()[0];
+    var targetCol = -1;
+    for (var c = 0; c < rowVals.length; c++) {
+      if (String(rowVals[c] === null || rowVals[c] === undefined ? "" : rowVals[c]).trim() === "") {
+        targetCol = c + 4;
+        break;
+      }
+    }
+    if (targetCol === -1) {
+      shCust.insertColumnAfter(maxCols);
+      targetCol = maxCols + 1;
+    }
+
+    var pCell = shCust.getRange(targetRow, targetCol);
+    pCell.setValue(amount);
+    pCell.setNumberFormat("₩#,##0");
+    if (summaryNote) {
+      pCell.setNote(summaryNote);
+    }
+
+    return {
+      updated: true,
+      mode: "existing",
+      rowNum: targetRow,
+      colNum: targetCol,
+      name: String(abVals[targetRow - 2][0] || name).trim(),
+      phone: _normPhoneDigits(abVals[targetRow - 2][1]) || phone
+    };
+  }
+
+  var newRow = -1;
+  for (var j = 0; j < abVals.length; j++) {
+    var aEmpty = String(abVals[j][0] || "").trim() === "";
+    var bEmpty = String(abVals[j][1] || "").trim() === "";
+    if (aEmpty && bEmpty) {
+      newRow = j + 2;
+      break;
+    }
+  }
+  if (newRow === -1) {
+    newRow = lastRow + 1;
+  }
+
+  shCust.getRange(newRow, 1).setValue(name);
+  var phoneCell = shCust.getRange(newRow, 2);
+  phoneCell.setNumberFormat("@");
+  phoneCell.setValue(phone);
+
+  var sumCell = shCust.getRange(newRow, 3);
+  if (!sumCell.getFormula()) {
+    sumCell.setFormula("=SUM(D" + newRow + ":Z" + newRow + ")");
+    sumCell.setNumberFormat("₩#,##0");
+  }
+
+  if (amount > 0) {
+    var dCell = shCust.getRange(newRow, 4);
+    dCell.setValue(amount);
+    dCell.setNumberFormat("₩#,##0");
+    if (summaryNote) {
+      dCell.setNote(summaryNote);
+    }
+  }
+
+  return {
+    updated: true,
+    mode: "new",
+    rowNum: newRow,
+    colNum: 4,
+    name: name,
+    phone: phone
+  };
+}
+
+function recordCigarSale(body) {
+  if (typeof CIGAR_SALES_SHEET_ID === "undefined" ||
+      !CIGAR_SALES_SHEET_ID ||
+      CIGAR_SALES_SHEET_ID.indexOf("여기에_") !== -1) {
+    throw new Error("CIGAR_SALES_SHEET_ID가 설정되지 않았습니다.");
+  }
+
+  var totalAmount = Math.max(0, Math.round(Number(body.totalAmount) || 0));
+  if (totalAmount <= 0) {
+    throw new Error("매출 금액은 0보다 커야 합니다.");
+  }
+
+  var saleDateStr = String(body.saleDate || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(saleDateStr)) {
+    saleDateStr = Utilities.formatDate(new Date(), "Asia/Seoul", "yyyy-MM-dd");
+  }
+  var dParts = saleDateStr.split("-");
+  var saleDateObj = new Date(Number(dParts[0]), Number(dParts[1]) - 1, Number(dParts[2]));
+  var summaryNote = String(body.summaryNote || "").trim();
+  var items = Array.isArray(body.items) ? body.items : [];
+  var cigarOrderId = String(body.cigarOrderId || "").trim();
+
+  var deductedItems = [];
+  if (items.length > 0) {
+    var invSs = _openSheetCached(CIGAR_SHEET_ID);
+    var shInv = invSs.getSheetByName("전체재고");
+    if (!shInv) throw new Error("'전체재고' 탭을 찾을 수 없습니다.");
+    var invLastRow = shInv.getLastRow();
+    if (invLastRow >= 2) {
+      var bnVals = shInv.getRange(2, 1, invLastRow - 1, 2).getValues();
+      var qtyVals = shInv.getRange(2, 6, invLastRow - 1, 1).getValues();
+
+      for (var k = 0; k < items.length; k++) {
+        var it = items[k];
+        var tB = String(it.brand || "").trim();
+        var tN = String(it.name || "").trim();
+        var tQty = Math.max(0, Math.round(Number(it.qty) || 0));
+        if (!tN || tQty <= 0) continue;
+
+        var tKey = _normCigarKey(tB, tN);
+        var matchIdx = -1;
+        for (var r = 0; r < bnVals.length; r++) {
+          var b = String(bnVals[r][0] || "").trim();
+          var n = String(bnVals[r][1] || "").trim();
+          if (b === tB && n === tN) {
+            matchIdx = r;
+            break;
+          }
+          if (matchIdx === -1 && _normCigarKey(b, n) === tKey) {
+            matchIdx = r;
+          }
+        }
+        if (matchIdx !== -1) {
+          var curStock = Number(String(qtyVals[matchIdx][0] || "0").replace(/[^\d-]/g, "")) || 0;
+          var newStock = Math.max(0, curStock - tQty);
+          qtyVals[matchIdx][0] = newStock;
+          shInv.getRange(matchIdx + 2, 6).setValue(newStock);
+          deductedItems.push({
+            brand: tB,
+            name: tN,
+            before: curStock,
+            after: newStock,
+            deducted: tQty
+          });
+        }
+      }
+    }
+  }
+
+  var salesSs = _openSheetCached(CIGAR_SALES_SHEET_ID);
+  var shRev = salesSs.getSheetByName("매출");
+  if (!shRev) throw new Error("'시가샵' 시트에서 '매출' 탭을 찾을 수 없습니다.");
+
+  var revLastRow = Math.max(2, shRev.getLastRow());
+  var abVals = shRev.getRange(2, 1, revLastRow - 1, 2).getValues();
+  var targetRevRow = 2;
+  for (var rv = abVals.length - 1; rv >= 0; rv--) {
+    var hasA = String(abVals[rv][0] === null || abVals[rv][0] === undefined ? "" : abVals[rv][0]).trim() !== "";
+    var hasB = String(abVals[rv][1] === null || abVals[rv][1] === undefined ? "" : abVals[rv][1]).trim() !== "";
+    if (hasA || hasB) {
+      targetRevRow = rv + 3;
+      break;
+    }
+  }
+
+  var dateCell = shRev.getRange(targetRevRow, 1);
+  dateCell.setValue(saleDateObj);
+  dateCell.setNumberFormat("yyyy-mm-dd");
+
+  var amtCell = shRev.getRange(targetRevRow, 2);
+  amtCell.setValue(totalAmount);
+  amtCell.setNumberFormat("₩#,##0");
+
+  var revNoteParts = [];
+  if (body.customer && body.customer.name) {
+    revNoteParts.push("손님: " + String(body.customer.name).trim());
+  }
+  if (summaryNote) {
+    revNoteParts.push(summaryNote);
+  }
+  if (revNoteParts.length > 0) {
+    amtCell.setNote(revNoteParts.join(" / "));
+  }
+
+  var customerResult = { updated: false };
+  if (body.customer && typeof body.customer === "object") {
+    var shCust = salesSs.getSheetByName("손님");
+    if (!shCust) throw new Error("'시가샵' 시트에서 '손님' 탭을 찾을 수 없습니다.");
+    customerResult = _writeCustomerPurchaseRow(shCust, body.customer, totalAmount, summaryNote);
+  }
+
+  // 연결된 시가 품목 예약이 있으면 자동 완료 처리
+  if (cigarOrderId) {
+    var orders = readKV("cigar_orders");
+    if (Array.isArray(orders)) {
+      var ordChanged = false;
+      for (var oi = 0; oi < orders.length; oi++) {
+        if (orders[oi] && String(orders[oi].id) === cigarOrderId) {
+          orders[oi].status = "completed";
+          orders[oi].completedAt = Utilities.formatDate(new Date(), "Asia/Seoul", "yyyy-MM-dd HH:mm");
+          ordChanged = true;
+          break;
+        }
+      }
+      if (ordChanged) writeKV("cigar_orders", orders);
+    }
+  }
+
+  return {
+    saleDate: saleDateStr,
+    totalAmount: totalAmount,
+    revenueRow: targetRevRow,
+    deductedItems: deductedItems,
+    customerResult: customerResult
+  };
+}
+
+function addCigarCustomer(body) {
+  if (typeof CIGAR_SALES_SHEET_ID === "undefined" ||
+      !CIGAR_SALES_SHEET_ID ||
+      CIGAR_SALES_SHEET_ID.indexOf("여기에_") !== -1) {
+    throw new Error("CIGAR_SALES_SHEET_ID가 설정되지 않았습니다.");
+  }
+  var salesSs = _openSheetCached(CIGAR_SALES_SHEET_ID);
+  var shCust = salesSs.getSheetByName("손님");
+  if (!shCust) throw new Error("'시가샵' 시트에서 '손님' 탭을 찾을 수 없습니다.");
+  var initAmt = Math.max(0, Math.round(Number(body.initialAmount) || 0));
+  var note = String(body.note || "").trim();
+  return _writeCustomerPurchaseRow(
+    shCust,
+    { mode: "new", name: body.name, phone: body.phone },
+    initAmt,
+    note
+  );
+}
+
+// -------------------- 1단계+2단계: 은행 입금 · 교재 문자 · 시가 품목 예약 자동화 --------------------
+function _defaultDepositConfig() {
+  return {
+    autoApplyTuition: true,
+    allowComboAutoY: false,
+    autoApplyBookSale: false,
+    bookMaxAmount: 60000,
+    accounts: [
+      { bank: "신한은행", suffix: "", role: "auto", label: "신한은행 기본 (학원비·시가샵 자동 판별)" },
+      { bank: "우리은행", suffix: "", role: "academy", label: "우리은행 전체 계좌 (학원비·교재비 · 카드정산 자동분리)" }
+    ],
+    payerMap: {},
+    tuitionOverrides: {},
+    cigarRegulars: [],
+    ignoreSenders: [
+      "예금결산이자", "마이신한포인트", "WON꿀머니", "우리카드포인트",
+      "우리오픈뱅킹반환", "네이버페이충전", "삼성증권", "유안타",
+      "미래에셋", "교보증권", "키움증권", "이자", "캐시백", "국세청"
+    ]
+  };
+}
+
+function _loadMergedDepositConfig() {
+  var savedCfg = readKV("deposit_config");
+  var cfg = _defaultDepositConfig();
+  if (savedCfg && typeof savedCfg === "object") {
+    if (savedCfg.autoApplyTuition !== undefined) cfg.autoApplyTuition = Boolean(savedCfg.autoApplyTuition);
+    if (savedCfg.allowComboAutoY !== undefined) cfg.allowComboAutoY = Boolean(savedCfg.allowComboAutoY);
+    if (savedCfg.autoApplyBookSale !== undefined) cfg.autoApplyBookSale = Boolean(savedCfg.autoApplyBookSale);
+    if (savedCfg.bookMaxAmount !== undefined && Number(savedCfg.bookMaxAmount) > 0) {
+      cfg.bookMaxAmount = Number(savedCfg.bookMaxAmount);
+    }
+    if (Array.isArray(savedCfg.accounts) && savedCfg.accounts.length > 0) cfg.accounts = savedCfg.accounts;
+    if (savedCfg.payerMap && typeof savedCfg.payerMap === "object") cfg.payerMap = savedCfg.payerMap;
+    if (savedCfg.tuitionOverrides && typeof savedCfg.tuitionOverrides === "object") cfg.tuitionOverrides = savedCfg.tuitionOverrides;
+    if (Array.isArray(savedCfg.cigarRegulars)) cfg.cigarRegulars = savedCfg.cigarRegulars;
+    if (Array.isArray(savedCfg.ignoreSenders)) cfg.ignoreSenders = savedCfg.ignoreSenders;
+  }
+  return cfg;
+}
+
+function _normMatchStr(s) {
+  return String(s || "").replace(/\s+/g, "").trim();
+}
+
+function _detectSettlementType(sender, combinedText) {
+  var s = _normMatchStr(sender).toUpperCase();
+  var all = _normMatchStr(combinedText).toUpperCase();
+  var cardCodes = "(?:현대|삼성|신한|국민|롯데|하나|우리|농협|비씨|외환|광주|전북|수협|제주|씨티|BC|KB|NH|HD|SS|LT|SH|WR|HN)";
+  var rePrefix = new RegExp("^" + cardCodes + "[-_]?\\d{5,}");
+  var reSuffix = new RegExp("\\d{5,}[-_]?" + cardCodes + "$");
+  var reAnyPrefix = new RegExp(cardCodes + "\\d{6,}");
+  var reAnySuffix = new RegExp("\\d{6,}" + cardCodes);
+  if (rePrefix.test(s) || reSuffix.test(s) || reAnyPrefix.test(all) || reAnySuffix.test(all)) {
+    return "card";
+  }
+  if (/(카드매출|카드정산|신용카드|체크카드|여신금융|결제대금|가맹점정산|KICC|NICE|KIS정보|KSNET|KCP|토스페이먼츠|다우데이타|스마트로|페이민트)/.test(all)) {
+    return "card";
+  }
+  return "";
+}
+
+function _cleanDepositSender(rawSender, rawBody) {
+  var rawOrig = String(rawSender || "").trim();
+  var s = _normMatchStr(rawOrig);
+  var bodyNoSpace = _normMatchStr(rawBody || "");
+  var bookRe = /(책값|교재비|교재|교제|문제집|일품|오투|통과\d*|미적분|물리|화학|심화|(?:^|[^\d-])[1-6]-[12](?![\d-])|(?:^|[^가-힣])책(?![임가]))/;
+  var hasBookKeyword = bookRe.test(s) || bookRe.test(bodyNoSpace);
+
+  var rawCands = [];
+  var parenRe = /\(([^)]+)\)/g;
+  var pm;
+  while ((pm = parenRe.exec(rawOrig)) !== null) {
+    var pn = _normMatchStr(pm[1]);
+    if (pn.length >= 2) rawCands.push(pn);
+  }
+  var toks = rawOrig.split(/[\s()]+/);
+  for (var t = 0; t < toks.length; t++) {
+    var tn = _normMatchStr(toks[t]);
+    if (tn.length >= 2) rawCands.push(tn);
+  }
+  if (s.length >= 2) rawCands.push(s);
+
+  var finTerms = [
+    "토스뱅크", "카카오뱅크", "카카오페이", "네이버페이", "케이뱅크", "새마을금고", "미래에셋",
+    "신한은행", "우리은행", "국민은행", "농협은행", "하나은행", "기업은행", "부산은행", "대구은행",
+    "광주은행", "전북은행", "경남은행", "제주은행", "삼성증권", "유안타", "키움", "한투",
+    "토스", "카카오", "케이", "새마을", "새마", "미래", "신한", "우리", "국민", "농협",
+    "하나", "기업", "우체국", "수협", "신협", "씨티", "제일", "네이버", "페이코",
+    "IBK", "BNK", "DGB", "KDB", "KB", "NH", "MG", "SC", "IM", "SH",
+    "태안", "서산", "당진"
+  ];
+  var relSuffixes = [
+    "과학교재비", "과학교재", "수학특강", "어머니", "아버지", "학부모",
+    "교재비", "특강비", "학원비", "수업료", "문제집", "일품책", "화학책",
+    "교재", "교제", "책값", "원비", "특강", "심화", "물리", "화학", "과학", "수학",
+    "오투", "통과2", "통과1", "통과", "미적분", "엄마", "아빠", "맘", "모", "부", "책", "님"
+  ];
+
+  function _stripOne(x) {
+    var c = String(x || "");
+    c = c.replace(/^\d{1,2}월/, "").replace(/\d{1,2}월$/, "").replace(/\d-\d.*$/, "");
+    for (var pass = 0; pass < 2; pass++) {
+      for (var i = 0; i < finTerms.length; i++) {
+        var term = finTerms[i];
+        var rePre = new RegExp("^" + term, "i");
+        if (rePre.test(c) && c.length - term.length >= 2) c = c.replace(rePre, "");
+        var reSuf = new RegExp(term + "$", "i");
+        if (reSuf.test(c) && c.length - term.length >= 2) c = c.replace(reSuf, "");
+      }
+    }
+    for (var rPass = 0; rPass < 2; rPass++) {
+      for (var j = 0; j < relSuffixes.length; j++) {
+        var suf = relSuffixes[j];
+        var reRel = new RegExp(suf + "$");
+        if (reRel.test(c) && c.length - suf.length >= 2) c = c.replace(reRel, "");
+      }
+    }
+    return c;
+  }
+
+  var cleanedCands = [];
+  function _addCand(v) {
+    if (v && v.length >= 2 && cleanedCands.indexOf(v) === -1) cleanedCands.push(v);
+  }
+  for (var k = 0; k < rawCands.length; k++) {
+    var sc = _stripOne(rawCands[k]);
+    _addCand(sc);
+    if (/^[가-힣]{3}$/.test(sc) && sc.charAt(2) === "이") {
+      _addCand(sc.slice(0, 2));
+    }
+  }
+
+  var noParen = _stripOne(s.replace(/\([^)]*\)/g, ""));
+  var core = (noParen && noParen.length >= 2) ? noParen : (cleanedCands.length > 0 ? cleanedCands[0] : s);
+  _addCand(core);
+
+  return {
+    raw: s,
+    core: core || s,
+    cands: cleanedCands,
+    hasBookKeyword: hasBookKeyword
+  };
+}
+
+function _parseKoreanDeposit(bankHint, title, text) {
+  var tStr = String(title || "").trim();
+  var bStr = String(text || "").trim();
+  var combined = (tStr + " " + bStr).trim();
+  if (!combined) return { ok: false, reason: "empty" };
+
+  var checkStr = combined.replace(/입출금\s*(?:알림|안내|\([^)]*\))?/g, " ");
+  var hasDeposit = /입금/.test(checkStr);
+  var hasOutflow = /(출금|지급|인출|승인|취소|결제|자동이체)/.test(checkStr);
+  if (!hasDeposit) return { ok: false, reason: "not_deposit" };
+  if (hasOutflow && !/(?:^|[\s\[])입금/.test(checkStr)) {
+    return { ok: false, reason: "outflow_only" };
+  }
+
+  var srcAll = (String(bankHint || "") + " " + combined).toLowerCase();
+  var bank = "기타";
+  if (srcAll.indexOf("신한") !== -1 || srcAll.indexOf("shinhan") !== -1 || srcAll.indexOf("sol") !== -1) {
+    bank = "신한은행";
+  } else if (srcAll.indexOf("우리") !== -1 || srcAll.indexOf("woori") !== -1 || srcAll.indexOf("won") !== -1) {
+    bank = "우리은행";
+  }
+
+  var bodyForParse = bStr || tStr;
+  var noBal = bodyForParse.replace(/(?:거래후\s*)?(?:잔액|출금가능액|잔고)\s*[:：]?\s*[\d,]+\s*원?/g, " ");
+  var combinedNoBal = combined.replace(/(?:거래후\s*)?(?:잔액|출금가능액|잔고)\s*[:：]?\s*[\d,]+\s*원?/g, " ");
+
+  var account = "";
+  var acctSuffix = "";
+  var acctM = noBal.match(/(\d{3,4}[-*]+\d{2,6}(?:[-*]+\d{0,6})?\**)/);
+  var parenM = noBal.match(/(?:입출금|계좌|예금|통장|저축|보통)\s*\(\s*(\d{3,6})\s*\)/);
+  if (acctM) {
+    account = acctM[1];
+    var acctDigits = account.replace(/[^\d]/g, "");
+    acctSuffix = acctDigits.length >= 4 ? acctDigits.slice(-4) : acctDigits;
+  } else if (parenM) {
+    account = parenM[0];
+    acctSuffix = parenM[1].slice(-4);
+  }
+
+  var amount = 0;
+  var m1 = combinedNoBal.match(/입금\s*[:：]?\s*₩?\s*([\d,]+)\s*원/);
+  var m2 = combinedNoBal.match(/₩?\s*([\d,]+)\s*원\s*입금/);
+  var m3 = noBal.match(/₩?\s*([\d,]+)\s*원/);
+  var m4 = combinedNoBal.match(/입금\s*[:：]?\s*₩?\s*([\d,]{4,})(?![\/.:-])/);
+  if (m1) amount = Number(m1[1].replace(/,/g, "")) || 0;
+  else if (m2) amount = Number(m2[1].replace(/,/g, "")) || 0;
+  else if (m3) amount = Number(m3[1].replace(/,/g, "")) || 0;
+  else if (m4) amount = Number(m4[1].replace(/,/g, "")) || 0;
+
+  if (amount <= 0) return { ok: false, reason: "no_amount" };
+
+  var sender = "";
+  var cleaned = "";
+  var ms1 = noBal.match(/(?:입금인|입금자|보낸분|의뢰인)\s*[:：]\s*([가-힣a-zA-Z0-9()_]{2,20})/);
+  if (ms1) {
+    sender = ms1[1].trim();
+    cleaned = noBal;
+  } else {
+    cleaned = noBal.replace(/\[[^\]]*\]/g, " ");
+    if (account) cleaned = cleaned.split(account).join(" ");
+    cleaned = cleaned.replace(/(?:입출금|계좌|예금|통장|저축|보통)\s*\(\s*\d{3,6}\s*\)/g, " ");
+    cleaned = cleaned.replace(/\d{4}[-./]\d{1,2}[-./]\d{1,2}/g, " ");
+    cleaned = cleaned.replace(/\d{1,2}[/.]\d{1,2}/g, " ");
+    cleaned = cleaned.replace(/\d{1,2}:\d{2}(?::\d{2})?/g, " ");
+    cleaned = cleaned.replace(/\d{3,4}-\d{4}/g, " ");
+    cleaned = cleaned.replace(/₩?\s*[\d,]+\s*원/g, " ");
+    cleaned = cleaned.replace(/(?:^|\s)[\d,]+(?=\s|$)/g, " ");
+    cleaned = cleaned.replace(/(?:슈퍼sol|sol뱅크|won뱅킹|fbs|cms|web발신|\bsol\b|\bwon\b)/gi, " ");
+    var noises = [
+      "신한은행", "우리은행", "신한", "우리", "은행", "뱅킹", "뱅크",
+      "입출금알림", "입출금안내", "입출금",
+      "입금안내", "입금알림", "계좌입금", "타행입금", "오픈뱅킹", "계좌이체", "타행이체",
+      "모바일", "스마트", "입금", "알림", "안내", "완료", "계좌", "가상계좌",
+      "인터넷", "펌뱅킹", "전자금융"
+    ];
+    for (var n = 0; n < noises.length; n++) {
+      cleaned = cleaned.split(noises[n]).join(" ");
+    }
+    cleaned = cleaned.replace(/[/|·•,:：\-*]+/g, " ");
+    var toks = cleaned.split(/\s+/).filter(function(t) { return t.trim().length >= 2; });
+    if (toks.length > 0) {
+      sender = toks[0].slice(0, 20);
+      if (toks.length >= 2 && /^(새마|농협|국민|신한|우리|하나|기업|토스|카카오|책값|교재비|교재|교제|문제집|책|엄마|아빠|맘|심화|물리|화학|오투|통과\d*|미적분|\d-\d|[가-힣]{2,4}(?:교재|책))$/.test(toks[1])) {
+        sender = (toks[0] + " " + toks[1]).slice(0, 24);
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    bank: bank,
+    account: account,
+    accountSuffix: acctSuffix,
+    amount: amount,
+    sender: sender || "입금자 미상",
+    cleanedBody: cleaned,
+    rawCombined: combined
+  };
+}
+
+function _resolveAccountRole(cfg, bank, suffix) {
+  var accts = Array.isArray(cfg.accounts) ? cfg.accounts : [];
+  if (suffix) {
+    for (var i = 0; i < accts.length; i++) {
+      var a = accts[i];
+      var aSfx = String(a.suffix || "").replace(/[^\d]/g, "");
+      if (a.bank === bank && aSfx && (suffix === aSfx || suffix.slice(-aSfx.length) === aSfx)) {
+        return a.role || "auto";
+      }
+    }
+  }
+  for (var j = 0; j < accts.length; j++) {
+    var b = accts[j];
+    if (b.bank === bank && !String(b.suffix || "").trim()) {
+      return b.role || "auto";
+    }
+  }
+  return bank === "우리은행" ? "academy" : "auto";
+}
+
+function _collectStudentRows(tuitionItems, baseStudentName) {
+  var baseN = _normMatchStr(baseStudentName);
+  var rows = [];
+  for (var i = 0; i < tuitionItems.length; i++) {
+    var it = tuitionItems[i];
+    var itBase = _normMatchStr(String(it.name || "").replace(/\([^)]*\)/g, ""));
+    if (itBase === baseN) rows.push(it);
+  }
+  return rows;
+}
+
+function _findTuitionMatches(tuitionItems, payerMap, senderInfo) {
+  var cands = [senderInfo.raw, senderInfo.core].concat(senderInfo.cands || []);
+  var seenC = {};
+  var uniqC = [];
+  for (var x = 0; x < cands.length; x++) {
+    if (cands[x] && !seenC[cands[x]]) { seenC[cands[x]] = true; uniqC.push(cands[x]); }
+  }
+
+  for (var a = 0; a < uniqC.length; a++) {
+    var c1 = uniqC[a];
+    for (var i = 0; i < tuitionItems.length; i++) {
+      var st1 = tuitionItems[i];
+      var base1 = _normMatchStr(String(st1.name || "").replace(/\([^)]*\)/g, ""));
+      if (base1 && base1 === c1) {
+        return { groups: [_collectStudentRows(tuitionItems, base1)], matchHow: "fullName" };
+      }
+    }
+  }
+
+  for (var b = 0; b < uniqC.length; b++) {
+    var c2 = uniqC[b];
+    for (var pk in payerMap) {
+      if (!Object.prototype.hasOwnProperty.call(payerMap, pk)) continue;
+      if (_normMatchStr(pk) === c2) {
+        var mapped = _normMatchStr(payerMap[pk].rawName || payerMap[pk].studentName || payerMap[pk]);
+        var grp = _collectStudentRows(tuitionItems, mapped);
+        if (grp.length > 0) return { groups: [grp], matchHow: "payerMap" };
+      }
+    }
+  }
+
+  for (var d = 0; d < uniqC.length; d++) {
+    var c3 = uniqC[d];
+    if (/^[가-힣]{2}$/.test(c3)) {
+      var bases = [];
+      for (var j = 0; j < tuitionItems.length; j++) {
+        var base3 = _normMatchStr(String(tuitionItems[j].name || "").replace(/\([^)]*\)/g, ""));
+        if (base3.length >= 3 && base3.slice(1) === c3 && bases.indexOf(base3) === -1) {
+          bases.push(base3);
+        }
+      }
+      if (bases.length > 0) {
+        return {
+          groups: bases.map(function(bn) { return _collectStudentRows(tuitionItems, bn); }),
+          matchHow: "givenName"
+        };
+      }
+    }
+  }
+
+  for (var e = 0; e < uniqC.length; e++) {
+    var c4 = uniqC[e];
+    if (/^[가-힣]{5}$/.test(c4)) {
+      var tail2 = c4.slice(-2);
+      var bases4 = [];
+      for (var k = 0; k < tuitionItems.length; k++) {
+        var base4 = _normMatchStr(String(tuitionItems[k].name || "").replace(/\([^)]*\)/g, ""));
+        if (base4.length >= 3 && base4.slice(1) === tail2 && bases4.indexOf(base4) === -1) {
+          bases4.push(base4);
+        }
+      }
+      if (bases4.length === 1) {
+        return { groups: [_collectStudentRows(tuitionItems, bases4[0])], matchHow: "suffixGiven" };
+      }
+    }
+  }
+
+  return { groups: [], matchHow: "none" };
+}
+
+// -------------------- 2단계-A: 학부모 교재비 발신 문자 자동 파싱 & 재고 매칭 --------------------
+function _normBookSearchText(s) {
+  var x = String(s || "").toLowerCase();
+  x = x.replace(/라이트쎈/g, "라이트 쎈").replace(/개념유형/g, "개념+유형").replace(/통과/g, "통합과학");
+  x = x.replace(/공통수학\s*([12])/g, "공통수학$1").replace(/통합과학\s*([12])/g, "통합과학$1");
+  return x;
+}
+
+function _stripBookCore(s) {
+  var x = _normBookSearchText(s);
+  x = x.replace(/\([^)]*\)/g, "");
+  x = x.replace(/(초등|중등|중학|고등|수학|과학|기본|최신개정|상태|a급|b급|c급)/g, "");
+  x = x.replace(/[\s+\-·•,._]+/g, "");
+  return x;
+}
+
+function _isTruncatedBookPrice(assessed, amount) {
+  var a = Number(assessed) || 0;
+  var m = Number(amount) || 0;
+  if (a <= 0 || m <= 0) return false;
+  return (
+    m === a ||
+    m === Math.floor(a / 100) * 100 ||
+    m === Math.round(a / 100) * 100 ||
+    m === Math.floor(a / 1000) * 1000 ||
+    m === Math.round(a / 1000) * 1000
+  );
+}
+
+function _matchInventoryBook(books, text, amount, gradeHint) {
+  var txtNorm = _normBookSearchText(text);
+  var txtNoSpace = txtNorm.replace(/\s+/g, "");
+  var txtAlnum = txtNorm.replace(/[\s+·•,._]+/g, "");
+  var isResearch = txtNorm.indexOf("연구용") !== -1;
+  var txtSems = txtNorm.match(/(?:^|[^\d-])([1-6]-[12])(?![\d-])/g) || [];
+  txtSems = txtSems.map(function(m) { return m.replace(/^[^\d]/, ""); });
+  var txtCommons = txtNorm.match(/공통수학[12]/g) || [];
+  var rateMap = { A: 0.85, B: 0.75, C: 0.65 };
+  var stopToks = {
+    "중등": 1, "중학": 1, "초등": 1, "고등": 1, "수학": 1, "과학": 1, "기본": 1,
+    "최신개정": 1, "상태": 1, "a급": 1, "b급": 1, "c급": 1, "2권": 1, "1세트": 1,
+    "먼저다": 1, "개념편": 1, "유형편": 1, "플러스": 1
+  };
+
+  var best = null;
+  var bestScore = 0;
+
+  for (var i = 0; i < books.length; i++) {
+    var b = books[i];
+    if (!b || Number(b.qty || 0) <= 0) continue;
+    var bNorm = _normBookSearchText(b.title);
+    var bSems = bNorm.match(/[1-6]-[12]/g) || [];
+    var bCommons = bNorm.match(/공통수학[12]/g) || [];
+
+    if (txtSems.length > 0 && bSems.length > 0) {
+      var semOk = false;
+      for (var si = 0; si < bSems.length; si++) {
+        if (txtSems.indexOf(bSems[si]) !== -1) { semOk = true; break; }
+      }
+      if (!semOk) continue;
+    }
+    if (txtCommons.length > 0 && bCommons.length > 0) {
+      var comOk = false;
+      for (var ci = 0; ci < bCommons.length; ci++) {
+        if (txtCommons.indexOf(bCommons[ci]) !== -1) { comOk = true; break; }
+      }
+      if (!comOk) continue;
+    }
+
+    var score = 0;
+    var tokHits = 0;
+    var brandHits = 0;
+
+    var bCore = _stripBookCore(b.title);
+    if (bCore.length >= 4 && txtAlnum.indexOf(bCore) !== -1) {
+      score += 65;
+      tokHits += 2;
+      brandHits += 1;
+    }
+
+    var toks = bNorm.split(/[\s()+]+/).filter(function(t) { return t.length >= 2 && !stopToks[t]; });
+    if (/(?:^|\s)쎈(?:\s|$)/.test(bNorm) && txtNorm.indexOf("쎈") !== -1 &&
+        bNorm.indexOf("라이트") === -1 && bNorm.indexOf("쎈b") === -1 &&
+        txtNorm.indexOf("라이트") === -1 && txtNorm.indexOf("쎈b") === -1) {
+      score += 30;
+      tokHits++;
+      brandHits++;
+    }
+    for (var ti = 0; ti < toks.length; ti++) {
+      var tk = toks[ti];
+      var isSemTok = /^[1-6]-[12]$|공통수학\d|통합과학\d/.test(tk);
+      if (txtNorm.indexOf(tk) !== -1 || txtNoSpace.indexOf(tk) !== -1 || txtAlnum.indexOf(tk) !== -1) {
+        tokHits++;
+        if (isSemTok) {
+          score += 35;
+        } else {
+          score += 32;
+          brandHits++;
+        }
+      } else if (tk.length >= 4 && txtAlnum.indexOf(tk.slice(0, 4)) !== -1) {
+        tokHits++;
+        brandHits++;
+        score += 26;
+      }
+    }
+    if (tokHits === 0) continue;
+
+    if (toks.length > 0 && tokHits >= toks.length && brandHits >= 1) {
+      score += 25;
+    }
+
+    if (gradeHint) {
+      score += (b.grade === gradeHint ? 20 : -15);
+    }
+    if (isResearch && String(b.note || "").indexOf("연구용") !== -1) {
+      score += 25;
+    }
+
+    var assessed = Math.round((Number(b.listPrice) || 0) * (rateMap[b.grade] || 0.75));
+    var diff = Math.abs(assessed - amount);
+    if (diff === 0) score += 35;
+    else if (_isTruncatedBookPrice(assessed, amount)) score += 30;
+    else if (diff <= 500) score += 22;
+    else if (diff <= 1000) score += 14;
+    else if (diff <= 2000) score += 8;
+    else if (diff <= 3000) score += 4;
+    else if (Number(b.listPrice) === amount) score += 15;
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = b;
+    }
+  }
+
+  var conf = bestScore >= 65 ? "high" : (bestScore >= 40 ? "medium" : "none");
+  return { book: conf !== "none" ? best : null, score: bestScore, confidence: conf };
+}
+
+function ingestBookSms(params) {
+  var contact = String(params.contact || "").trim();
+  var phone = String(params.phone || "").trim();
+  var text = String(params.text || "").trim();
+  var manualStudent = String(params.student || "").trim();
+  var manualBookTitle = String(params.bookTitle || "").trim();
+  var manualBookGrade = String(params.bookGrade || "").trim().toUpperCase();
+  var manualBookId = Number(params.bookId || 0);
+  var manualAmount = Number(params.amount || 0);
+  var dryRun = (params.dryRun === true || String(params.dryRun) === "true");
+
+  var cfg = _loadMergedDepositConfig();
+  var bookMax = Number(cfg.bookMaxAmount) || 60000;
+
+  var gradeHint = manualBookGrade;
+  if (!gradeHint) {
+    var gm = text.match(/([abcABC])\s*급/);
+    if (gm) gradeHint = gm[1].toUpperCase();
+  }
+
+  var amount = manualAmount;
+  var hasBookCue = false;
+  var hasPayCue = false;
+  if (amount <= 0) {
+    var amtRe = /([\d,]{4,7})\s*원/g;
+    var am;
+    var foundAmts = [];
+    while ((am = amtRe.exec(text)) !== null) {
+      var v = Number(am[1].replace(/,/g, "")) || 0;
+      if (v >= 1000 && v < bookMax) foundAmts.push(v);
+    }
+    if (foundAmts.length === 0) {
+      return { ignored: true, reason: "no_book_amount", rawText: text };
+    }
+
+    var isNonBookOrOutgoing = /(시가|릴로|시가릴로|다비도프|푸엔테|올리바|파드론|코히바|알렉|로키파텔|택배비|배송비|상품권)|((?:이체|입금|송금)\s*(?:했|드렸|완료|보냈|해드렸))/.test(text);
+    if (isNonBookOrOutgoing) {
+      return { ignored: true, reason: "excluded_non_book_sms", rawText: text };
+    }
+
+    hasBookCue = /(책값|교재비|교재|교제|문제집|연구용|[abcABC]급|(?:^|[^가-힣])책(?![임가])|(?:^|[^\d-])[1-6]-[12](?![\d-])|공통수학|통합과학|미적분|대수|기하|확통|물리|화학|생명|지구과학)/.test(text);
+    hasPayCue = /(이체|입금|송금|계좌|부탁|감사|주시면)/.test(text);
+    if (!hasPayCue) {
+      return { ignored: true, reason: "not_book_request_sms", rawText: text };
+    }
+    amount = foundAmts[foundAmts.length - 1];
+  }
+
+  var matchedBookTitle = manualBookTitle;
+  var matchedBookGrade = manualBookGrade;
+  var matchedBookId = manualBookId;
+  var matchConfidence = manualBookTitle ? "manual" : "none";
+
+  if (!matchedBookTitle) {
+    try {
+      var bkBundle = readAcademyBooks();
+      var bkRes = _matchInventoryBook((bkBundle && bkBundle.books) || [], text, amount, gradeHint);
+      if (bkRes.book) {
+        matchedBookTitle = bkRes.book.title;
+        matchedBookGrade = bkRes.book.grade;
+        matchedBookId = bkRes.book.id;
+        matchConfidence = bkRes.confidence;
+      }
+    } catch (e) {}
+  }
+
+  if (manualAmount <= 0 && !hasBookCue && !matchedBookTitle) {
+    return { ignored: true, reason: "not_book_request_sms", rawText: text };
+  }
+
+  var now = new Date();
+  var nowMs = now.getTime();
+  var curYear = Number(Utilities.formatDate(now, "Asia/Seoul", "yyyy"));
+  var createdAt = Utilities.formatDate(now, "Asia/Seoul", "yyyy-MM-dd HH:mm");
+
+  var studentName = manualStudent;
+  var tuitionItems = [];
+  try {
+    var tBundle = readAcademyTuition(curYear);
+    if (tBundle && tBundle.exists && Array.isArray(tBundle.items)) tuitionItems = tBundle.items;
+  } catch (e) {}
+
+  if (!studentName && contact) {
+    var cInfo = _cleanDepositSender(contact, "");
+    var tm = _findTuitionMatches(tuitionItems, cfg.payerMap || {}, cInfo);
+    if (tm.groups.length === 1) {
+      studentName = tm.groups[0][0].name;
+    }
+  }
+  if (!studentName && text && tuitionItems.length > 0) {
+    for (var i = 0; i < tuitionItems.length; i++) {
+      var baseN = _normMatchStr(String(tuitionItems[i].name || "").replace(/\([^)]*\)/g, ""));
+      if (baseN.length >= 2 && text.indexOf(baseN) !== -1) {
+        studentName = baseN;
+        break;
+      }
+    }
+    if (!studentName) {
+      var gHits = [];
+      for (var j = 0; j < tuitionItems.length; j++) {
+        var bN = _normMatchStr(String(tuitionItems[j].name || "").replace(/\([^)]*\)/g, ""));
+        if (bN.length >= 3) {
+          var gn = bN.slice(1);
+          var gRe = new RegExp("(?:^|[\\s,.'\"])" + gn + "(?:이|가|는|은|도|의|[\\s,.]|$)");
+          if (gRe.test(text) && gHits.indexOf(bN) === -1) gHits.push(bN);
+        }
+      }
+      if (gHits.length === 1) studentName = gHits[0];
+    }
+  }
+
+  var reqs = readKV("book_requests");
+  if (!Array.isArray(reqs)) reqs = [];
+
+  if (!dryRun) {
+    for (var q = 0; q < Math.min(15, reqs.length); q++) {
+      var prev = reqs[q];
+      if (!prev || prev.status !== "waiting") continue;
+      if (_normMatchStr(prev.studentName) === _normMatchStr(studentName) &&
+          Number(prev.amount) === amount &&
+          Math.abs(nowMs - Number(prev.ts || 0)) <= 10 * 60 * 1000) {
+        return {
+          ignored: true,
+          reason: "duplicate_book_sms_10m",
+          item: prev,
+          notifyTitle: "📚 이미 예약된 교재 문자",
+          notifyBody: (studentName || "학생미상") + " · ₩" + amount.toLocaleString()
+        };
+      }
+    }
+  }
+
+  var reqItem = {
+    id: "breq-" + nowMs + "-" + Math.floor(Math.random() * 1000),
+    ts: nowMs,
+    createdAt: createdAt,
+    status: "waiting",
+    contact: contact,
+    phone: phone,
+    studentName: studentName,
+    amount: amount,
+    gradeHint: gradeHint,
+    matchedBookTitle: matchedBookTitle,
+    matchedBookGrade: matchedBookGrade,
+    matchedBookId: matchedBookId,
+    matchConfidence: matchConfidence,
+    rawText: text
+  };
+
+  if (!dryRun) {
+    reqs.unshift(reqItem);
+    if (reqs.length > 100) reqs = reqs.slice(0, 100);
+    writeKV("book_requests", reqs);
+  }
+
+  var nBody = (studentName || contact || "학생 미지정") + " · ₩" + amount.toLocaleString() +
+    (matchedBookTitle ? (" · " + matchedBookTitle) : "");
+
+  return {
+    ignored: false,
+    dryRun: dryRun,
+    routedTo: "book",
+    notifyTitle: "📚 교재비 예약 등록 완료",
+    notifyBody: nBody,
+    item: reqItem
+  };
+}
+
+function _findMatchingBookRequest(studentName, bookAmt) {
+  var reqs = readKV("book_requests");
+  if (!Array.isArray(reqs) || reqs.length === 0) return null;
+  var nowMs = new Date().getTime();
+  var maxAgeMs = 35 * 24 * 60 * 60 * 1000;
+  var stuBase = _normMatchStr(String(studentName || "").replace(/\([^)]*\)/g, ""));
+
+  var waiting = [];
+  for (var i = 0; i < reqs.length; i++) {
+    var r = reqs[i];
+    if (!r || r.status !== "waiting") continue;
+    if (r.ts && (nowMs - Number(r.ts)) > maxAgeMs) continue;
+    waiting.push(r);
+  }
+  if (waiting.length === 0) return null;
+
+  if (stuBase && bookAmt > 0) {
+    var stuWaiting = waiting.filter(function(w) {
+      return _normMatchStr(String(w.studentName || "").replace(/\([^)]*\)/g, "")) === stuBase;
+    });
+    for (var a = 0; a < stuWaiting.length; a++) {
+      if (Number(stuWaiting[a].amount) === bookAmt) {
+        return { req: stuWaiting[a], exact: true };
+      }
+    }
+    for (var b = 0; b < stuWaiting.length; b++) {
+      var rAmt = Number(stuWaiting[b].amount);
+      if (_isTruncatedBookPrice(rAmt, bookAmt) || _isTruncatedBookPrice(bookAmt, rAmt) || Math.abs(rAmt - bookAmt) <= 1000) {
+        return { req: stuWaiting[b], exact: (stuWaiting.length === 1) };
+      }
+    }
+    if (stuWaiting.length > 0) {
+      return { req: stuWaiting[0], exact: false };
+    }
+  }
+
+  if (bookAmt > 0) {
+    var amtHits = waiting.filter(function(w) { return Number(w.amount) === bookAmt; });
+    if (amtHits.length === 1) return { req: amtHits[0], exact: false };
+    var truncHits = waiting.filter(function(w) {
+      var rAmt = Number(w.amount);
+      return _isTruncatedBookPrice(rAmt, bookAmt) || _isTruncatedBookPrice(bookAmt, rAmt);
+    });
+    if (truncHits.length === 1) return { req: truncHits[0], exact: false };
+  }
+  return null;
+}
+
+// -------------------- 2단계-B: 시가샵 품목 예약 (문자·클립보드 → 입금 자동 프리필) --------------------
+const CIGAR_KEYWORD_RE = /(시가릴로|시가|릴로|다비도프|푸엔테|아투로|올리바|파드론|코히바|알렉|로키파텔|쿠사노|리가\s*프리바다|리가|아쉬톤|몬테크리스토|플라센시아|크라운드|파운데이션|던바튼|카리요|에이징룸|페리오|일루지오네|호야|라\s*오로라|라\s*팔리나|워프드|트리니다드|다이아몬드\s*크라운|드류|갓\s*오브\s*파이어|업만|쿠바니토스|프리메로스|코로넷|로부스토|토로|코로나|처칠|마두로|내츄럴|벨리코소|토페도|세노리타스|davidoff|fuente|oliva|padron|cohiba|alec|rocky|cusano|liga|ashton|montecristo|plasencia|nub|cain|robusto|toro|corona|churchill|maduro|tin|\d+\s*(?:틴|개비|개씩|스틱))/i;
+
+function _parseKoreanPriceAny(text) {
+  var s = String(text || "");
+  if (!s) return 0;
+  // 계좌번호/전화번호 제거
+  var cleaned = s.replace(/\b01[016789][-\s]?\d{3,4}[-\s]?\d{4}\b/g, " ")
+                 .replace(/\b\d{3}[-\s]\d{3,4}[-\s]\d{4,6}\b/g, " ");
+
+  var candidates = [];
+  // 1) "25만 5천원", "25만5000원", "25만원", "18.5만원"
+  var reMan = /(\d+(?:\.\d+)?)\s*만(?:\s*(\d{1,4})\s*(?:천\s*)?원?|\s*원)?/g;
+  var m;
+  while ((m = reMan.exec(cleaned)) !== null) {
+    var base = Math.round(Number(m[1]) * 10000);
+    var extra = 0;
+    if (m[2]) {
+      var n2 = Number(m[2]);
+      extra = (n2 < 10) ? (n2 * 1000) : n2;
+    }
+    var tot = base + extra;
+    if (tot >= 5000 && tot <= 50000000) candidates.push(tot);
+  }
+  // 2) "185,000원", "85000원", "₩185,000"
+  var reWon = /(?:₩\s*([\d,]{4,9})|([\d,]{4,9})\s*원)/g;
+  while ((m = reWon.exec(cleaned)) !== null) {
+    var rawNum = m[1] || m[2];
+    var v = Number(String(rawNum).replace(/,/g, "")) || 0;
+    if (v >= 5000 && v <= 50000000) candidates.push(v);
+  }
+  if (candidates.length === 0) return 0;
+  // 총액 라인이 있으면 우선
+  var totLine = cleaned.match(/(?:총|합계|결제|입금|이체|금액)\s*[:：]?\s*(?:₩\s*)?(\d+(?:\.\d+)?\s*만(?:\s*\d{1,4}\s*천?)?\s*원?|[\d,]{4,9}\s*원)/);
+  if (totLine) {
+    var subVal = _parseKoreanPriceAny(totLine[1]);
+    if (subVal > 0) return subVal;
+  }
+  return candidates[candidates.length - 1];
+}
+
+function _extractCigarOrderItemsText(rawText, custName) {
+  var lines = String(rawText || "").split(/\r?\n/);
+  var kept = [];
+  var normCust = _normCustName(custName);
+  for (var i = 0; i < lines.length; i++) {
+    var ln = String(lines[i] || "").trim();
+    if (!ln) continue;
+    // 계좌 안내, 순수 총액, 인사말, 전화번호만 있는 줄 제외
+    if (/^(?:신한|우리|국민|농협|하나|기업|카카오|토스)?\s*\d{3}[-\s]?\d{3,4}[-\s]?\d{4,6}/.test(ln)) continue;
+    if (/^(?:01[016789][-\s]?\d{3,4}[-\s]?\d{4})$/.test(ln)) continue;
+    if (/^(?:총|합계|결제금액|총액)\s*[:：]?\s*(?:₩\s*)?[\d.,만천\s]+원?$/.test(ln)) continue;
+    if (/^(?:감사합니다|감사드립니다|좋은\s*하루|이체\s*부탁|입금\s*부탁|확인\s*후\s*발송)[.!\s]*$/.test(ln)) continue;
+    if (normCust && _normCustName(ln.replace(/01[016789][-\s]?\d{3,4}[-\s]?\d{4}/g, "")) === normCust) continue;
+    kept.push(ln);
+  }
+  return kept.length > 0 ? kept.join("\n") : String(rawText || "").trim();
+}
+
+function ingestCigarOrder(params) {
+  var contact = String(params.contact || "").trim();
+  var phone = _normPhoneDigits(params.phone || "");
+  var text = String(params.text || "").trim();
+  var manualCustomer = String(params.customerName || "").trim();
+  var manualAmount = Math.max(0, Math.round(Number(params.amount) || 0));
+  var dryRun = (params.dryRun === true || String(params.dryRun) === "true");
+
+  if (!text) {
+    return { ignored: true, reason: "empty_text", notifyTitle: "⚠️ 빈 텍스트", notifyBody: "복사된 내용이 없습니다." };
+  }
+
+  // 본문 내 전화번호 추출
+  if (!phone) {
+    var pm = text.match(/01[016789][-\s]?\d{3,4}[-\s]?\d{4}/);
+    if (pm) phone = _normPhoneDigits(pm[0]);
+  }
+
+  var cfg = _loadMergedDepositConfig();
+  var customers = [];
+  try {
+    var cBundle = readCigarCustomers();
+    if (cBundle && cBundle.configured !== false && Array.isArray(cBundle.customers)) {
+      customers = cBundle.customers;
+    }
+  } catch (e) {}
+
+  var customerName = manualCustomer;
+  if (!customerName && phone) {
+    for (var pIdx = 0; pIdx < customers.length; pIdx++) {
+      if (_normPhoneDigits(customers[pIdx].phone) === phone) {
+        customerName = customers[pIdx].name;
+        break;
+      }
+    }
+  }
+  if (!customerName && contact) {
+    var cleanC = _normCustName(contact.replace(/(님|고객|손님|시가|서산)$/g, ""));
+    for (var cIdx = 0; cIdx < customers.length; cIdx++) {
+      if (_normCustName(customers[cIdx].name) === cleanC) {
+        customerName = customers[cIdx].name;
+        if (!phone) phone = _normPhoneDigits(customers[cIdx].phone);
+        break;
+      }
+    }
+    if (!customerName && cleanC.length >= 2) {
+      customerName = contact.replace(/(님|고객|손님)$/g, "").trim();
+    }
+  }
+  if (!customerName) {
+    // 본문에서 기존 손님 이름 또는 단골 이름 자동 탐색
+    var textNoSpace = _normCustName(text);
+    for (var ci = 0; ci < customers.length; ci++) {
+      var cn = _normCustName(customers[ci].name);
+      if (cn.length >= 2 && textNoSpace.indexOf(cn) !== -1) {
+        customerName = customers[ci].name;
+        if (!phone) phone = _normPhoneDigits(customers[ci].phone);
+        break;
+      }
+    }
+    if (!customerName && Array.isArray(cfg.cigarRegulars)) {
+      for (var ri = 0; ri < cfg.cigarRegulars.length; ri++) {
+        var rn = _normCustName(cfg.cigarRegulars[ri]);
+        if (rn.length >= 2 && textNoSpace.indexOf(rn) !== -1) {
+          customerName = String(cfg.cigarRegulars[ri]).trim();
+          break;
+        }
+      }
+    }
+  }
+
+  var amount = manualAmount > 0 ? manualAmount : _parseKoreanPriceAny(text);
+  var itemsText = _extractCigarOrderItemsText(text, customerName);
+
+  var now = new Date();
+  var nowMs = now.getTime();
+  var createdAt = Utilities.formatDate(now, "Asia/Seoul", "yyyy-MM-dd HH:mm");
+
+  var orders = readKV("cigar_orders");
+  if (!Array.isArray(orders)) orders = [];
+
+  if (!dryRun) {
+    for (var oi = 0; oi < Math.min(15, orders.length); oi++) {
+      var prev = orders[oi];
+      if (!prev || prev.status !== "waiting") continue;
+      if (_normCustName(prev.customerName) === _normCustName(customerName) &&
+          Number(prev.amount || 0) === amount &&
+          _normMatchStr(prev.itemsText) === _normMatchStr(itemsText) &&
+          Math.abs(nowMs - Number(prev.ts || 0)) <= 10 * 60 * 1000) {
+        return {
+          ignored: true,
+          reason: "duplicate_cigar_order_10m",
+          item: prev,
+          notifyTitle: "🚬 이미 예약된 시가 품목",
+          notifyBody: (customerName || "손님미상") + (amount > 0 ? (" · ₩" + amount.toLocaleString()) : "")
+        };
+      }
+    }
+  }
+
+  var ordItem = {
+    id: "cord-" + nowMs + "-" + Math.floor(Math.random() * 1000),
+    ts: nowMs,
+    createdAt: createdAt,
+    status: "waiting",
+    customerName: customerName,
+    contact: contact,
+    phone: phone,
+    amount: amount,
+    itemsText: itemsText,
+    rawText: text
+  };
+
+  if (!dryRun) {
+    orders.unshift(ordItem);
+    if (orders.length > 100) orders = orders.slice(0, 100);
+    writeKV("cigar_orders", orders);
+  }
+
+  var previewLine = itemsText.replace(/\s+/g, " ").slice(0, 45);
+  var nBody = (customerName || "손님 미지정") +
+    (amount > 0 ? (" · ₩" + amount.toLocaleString()) : "") +
+    (previewLine ? (" · " + previewLine) : "");
+
+  return {
+    ignored: false,
+    dryRun: dryRun,
+    routedTo: "cigar_order",
+    notifyTitle: "🚬 시가 품목 예약 등록 완료",
+    notifyBody: nBody,
+    item: ordItem
+  };
+}
+
+function _findMatchingCigarOrder(customerHint, rawSender, amount) {
+  var orders = readKV("cigar_orders");
+  if (!Array.isArray(orders) || orders.length === 0) return null;
+  var nowMs = new Date().getTime();
+  var maxAgeMs = 35 * 24 * 60 * 60 * 1000;
+
+  var waiting = [];
+  for (var i = 0; i < orders.length; i++) {
+    var o = orders[i];
+    if (!o || o.status !== "waiting") continue;
+    if (o.ts && (nowMs - Number(o.ts)) > maxAgeMs) continue;
+    waiting.push(o);
+  }
+  if (waiting.length === 0) return null;
+
+  var c1 = _normCustName(customerHint);
+  var c2 = _normCustName(rawSender);
+
+  function _sameCust(ord) {
+    var on1 = _normCustName(ord.customerName);
+    var on2 = _normCustName(ord.contact);
+    if (c1 && c1.length >= 2 && (on1 === c1 || on2 === c1)) return true;
+    if (c2 && c2.length >= 2 && (on1 === c2 || on2 === c2)) return true;
+    return false;
+  }
+
+  var custMatches = waiting.filter(_sameCust);
+  if (custMatches.length > 0) {
+    if (amount > 0) {
+      for (var a = 0; a < custMatches.length; a++) {
+        if (Number(custMatches[a].amount || 0) === amount) {
+          return { order: custMatches[a], exact: true };
+        }
+      }
+      for (var b = 0; b < custMatches.length; b++) {
+        var oa = Number(custMatches[b].amount || 0);
+        if (oa > 0 && Math.abs(oa - amount) <= 5000) {
+          return { order: custMatches[b], exact: true };
+        }
+      }
+    }
+    return { order: custMatches[0], exact: false };
+  }
+
+  // 이름이 안 잡혔더라도 정확 금액 일치 대기 예약이 단 1건뿐이면 연결
+  if (amount >= 10000) {
+    var amtHits = waiting.filter(function(w) { return Number(w.amount || 0) === amount; });
+    if (amtHits.length === 1) {
+      return { order: amtHits[0], exact: false };
+    }
+  }
+  return null;
+}
+
+// -------------------- 2단계-C: 만능 클립보드 원클릭 라우터 (교재비 · 시가 품목 자동 판별) --------------------
+function ingestClipboard(params) {
+  var text = String(params.text || "").trim();
+  var contact = String(params.contact || "").trim();
+  var phone = String(params.phone || "").trim();
+  var dryRun = (params.dryRun === true || String(params.dryRun) === "true");
+
+  if (!text) {
+    return {
+      ignored: true,
+      routedTo: "none",
+      reason: "empty_clipboard",
+      notifyTitle: "⚠️ 클립보드가 비어 있습니다",
+      notifyBody: "예약할 문자나 카톡 내용을 먼저 복사해 주세요."
+    };
+  }
+
+  // 1) 명시적 시가 키워드가 있으면 시가 품목 예약으로 즉시 라우팅
+  if (CIGAR_KEYWORD_RE.test(text)) {
+    return ingestCigarOrder({ contact: contact, phone: phone, text: text, dryRun: dryRun });
+  }
+
+  // 2) 교재비 안내 문자 판별 (1,000~59,999원 + 교재/이체 단서)
+  var bRes = ingestBookSms({ contact: contact, phone: phone, text: text, dryRun: dryRun });
+  if (!bRes.ignored) {
+    return bRes;
+  }
+  if (bRes.reason === "duplicate_book_sms_10m") {
+    return bRes;
+  }
+
+  // 3) 교재비가 아니더라도 기존 시가 손님 이름 또는 총액/연락처 포함 주문이면 시가 품목 예약으로 폴백
+  var parsedAmt = _parseKoreanPriceAny(text);
+  if (parsedAmt >= 10000 || /01[016789][-\s]?\d{3,4}[-\s]?\d{4}/.test(text)) {
+    return ingestCigarOrder({ contact: contact, phone: phone, text: text, dryRun: dryRun });
+  }
+
+  return {
+    ignored: true,
+    routedTo: "none",
+    reason: "unrecognized_clipboard",
+    notifyTitle: "⚠️ 예약 인식 불가",
+    notifyBody: "교재비 또는 시가 품목 형식을 찾지 못했습니다."
+  };
+}
+
+function ingestDeposit(params) {
+  var bankHint = String(params.bank || "").trim();
+  var title = String(params.title || "").trim();
+  var text = String(params.text || "").trim();
+  var dryRun = (params.dryRun === true || String(params.dryRun) === "true");
+
+  var parsed = _parseKoreanDeposit(bankHint, title, text);
+  if (!parsed.ok) {
+    return { ignored: true, reason: parsed.reason, rawText: (title + " " + text).trim() };
+  }
+
+  if (parsed.amount <= 10) {
+    return { ignored: true, reason: "small_verification_amount", parsed: parsed };
+  }
+  if (/^\d{2}\.\d{2}~/.test(_normMatchStr(parsed.sender))) {
+    return { ignored: true, reason: "interest_period", parsed: parsed };
+  }
+
+  var cfg = _loadMergedDepositConfig();
+  var senderInfo = _cleanDepositSender(parsed.sender, parsed.cleanedBody);
+  var senderNorm = senderInfo.raw;
+  var ignoreList = cfg.ignoreSenders || [];
+
+  for (var ig = 0; ig < ignoreList.length; ig++) {
+    var kw = _normMatchStr(ignoreList[ig]);
+    if (kw && kw !== "카드" && (senderNorm.indexOf(kw) !== -1 || senderInfo.core.indexOf(kw) !== -1)) {
+      return { ignored: true, reason: "ignored_sender:" + ignoreList[ig], parsed: parsed };
+    }
+  }
+
+  var role = _resolveAccountRole(cfg, parsed.bank, parsed.accountSuffix);
+  if (role === "ignore") {
+    return { ignored: true, reason: "ignored_account:" + parsed.accountSuffix, parsed: parsed };
+  }
+
+  var now = new Date();
+  var nowMs = now.getTime();
+  var dateStr = Utilities.formatDate(now, "Asia/Seoul", "yyyy-MM-dd");
+  var receivedAt = Utilities.formatDate(now, "Asia/Seoul", "yyyy-MM-dd HH:mm");
+  var curYear = Number(Utilities.formatDate(now, "Asia/Seoul", "yyyy"));
+  var curMonth = Number(Utilities.formatDate(now, "Asia/Seoul", "M"));
+
+  var queue = readKV("deposit_queue");
+  if (!Array.isArray(queue)) queue = [];
+  if (!dryRun) {
+    for (var q = 0; q < Math.min(20, queue.length); q++) {
+      var prev = queue[q];
+      if (!prev) continue;
+      var sameCore = (prev.bank === parsed.bank && Number(prev.amount) === parsed.amount && _normMatchStr(prev.sender) === senderNorm);
+      var prevTs = Number(prev.ts || 0);
+      if (sameCore && prevTs > 0 && Math.abs(nowMs - prevTs) <= 10 * 60 * 1000) {
+        return { ignored: true, reason: "duplicate_within_10m", parsed: parsed };
+      }
+    }
+  }
+
+  var settType = _detectSettlementType(parsed.sender, parsed.rawCombined);
+  if (role === "card_settlement" && !settType) settType = "card";
+  if (settType === "card") {
+    var settItem = {
+      id: "dep-" + nowMs + "-" + Math.floor(Math.random() * 1000),
+      ts: nowMs,
+      receivedAt: receivedAt,
+      date: dateStr,
+      bank: parsed.bank,
+      account: parsed.account,
+      accountSuffix: parsed.accountSuffix,
+      sender: parsed.sender,
+      senderCore: senderInfo.core,
+      amount: parsed.amount,
+      rawText: (title && text && text.indexOf(title) === -1) ? ("[" + title + "] " + text) : (text || title),
+      category: "card_settlement",
+      status: "card_logged",
+      matchedStudent: "",
+      matchedRowNum: 0,
+      matchedRows: [],
+      matchedMonth: curMonth,
+      matchedYear: curYear,
+      matchedCustomer: "",
+      bookAmount: 0,
+      appliedNote: "💳 카드 매출 정산 입금 자동 기록 (대기함 제외 · 이중집계 방지)"
+    };
+    if (!dryRun) {
+      queue.unshift(settItem);
+      if (queue.length > 200) queue = queue.slice(0, 200);
+      writeKV("deposit_queue", queue);
+    }
+    return {
+      ignored: false,
+      dryRun: dryRun,
+      status: settItem.status,
+      category: settItem.category,
+      notifyTitle: "💳 카드 정산 입금 기록",
+      notifyBody: parsed.bank + " · " + parsed.sender + " · ₩" + parsed.amount.toLocaleString(),
+      item: settItem
+    };
+  }
+
+  for (var ig2 = 0; ig2 < ignoreList.length; ig2++) {
+    if (_normMatchStr(ignoreList[ig2]) === "카드" && senderNorm.indexOf("카드") !== -1) {
+      return { ignored: true, reason: "ignored_sender:카드", parsed: parsed };
+    }
+  }
+
+  var bookMax = Number(cfg.bookMaxAmount) || 60000;
+  var category = (role === "cigar") ? "cigar" : (role === "academy" ? "academy" : "unknown");
+  var status = "pending";
+  var matchedStudent = "";
+  var matchedRowNum = 0;
+  var matchedRows = [];
+  var matchedMonth = curMonth;
+  var matchedCustomer = "";
+  var bookAmount = 0;
+  var linkedBookRequestId = "";
+  var suggestedBookTitle = "";
+  var suggestedBookGrade = "";
+  var suggestedBookId = 0;
+  var appliedBookInfo = null;
+  var linkedCigarOrderId = "";
+  var suggestedCigarText = "";
+  var suggestedCigarCustomer = "";
+  var suggestedCigarPhone = "";
+  var appliedNote = "";
+
+  var tuitionItems = [];
+  if (role !== "cigar") {
+    try {
+      var tBundle = readAcademyTuition(curYear);
+      if (tBundle && tBundle.exists && Array.isArray(tBundle.items)) {
+        tuitionItems = tBundle.items;
+      }
+    } catch (e) {}
+  }
+
+  var tMatch = (role !== "cigar")
+    ? _findTuitionMatches(tuitionItems, cfg.payerMap || {}, senderInfo)
+    : { groups: [], matchHow: "none" };
+
+  if (tMatch.groups.length >= 2) {
+    category = senderInfo.hasBookKeyword ? "book" : "academy";
+    var dupNames = tMatch.groups.slice(0, 4).map(function(g) { return g[0].name; }).join(", ");
+    appliedNote = "이름 일치 학생 " + tMatch.groups.length + "명 (" + dupNames + ") — 대기함에서 선택";
+  }
+
+  if (tMatch.groups.length === 1) {
+    var stuRows = tMatch.groups[0];
+    var mainStu = stuRows[0];
+    var mainBaseName = _normMatchStr(String(mainStu.name || "").replace(/\([^)]*\)/g, ""));
+    matchedStudent = mainStu.name;
+    matchedRowNum = mainStu.rowNum;
+    var howNote = (tMatch.matchHow === "givenName" || tMatch.matchHow === "suffixGiven") ? " (성 제외 이름 매칭)" : "";
+
+    var ovObj = (cfg.tuitionOverrides && cfg.tuitionOverrides[mainBaseName]) ? cfg.tuitionOverrides[mainBaseName] : null;
+    var ovAmt = ovObj ? (Number(ovObj.actualAmount) || 0) : 0;
+    var ovMemo = ovObj && ovObj.memo ? (" · " + ovObj.memo) : "";
+
+    var sumAllRowsAmt = 0;
+    var exactRowMatch = null;
+    var minRowAmt = 0;
+    for (var sr = 0; sr < stuRows.length; sr++) {
+      var rAmt = Number(stuRows[sr].amount || 0);
+      if (rAmt > 0) {
+        sumAllRowsAmt += rAmt;
+        if (minRowAmt === 0 || rAmt < minRowAmt) minRowAmt = rAmt;
+        if (rAmt === parsed.amount && !exactRowMatch) exactRowMatch = stuRows[sr];
+      }
+    }
+
+    var isOverrideExact = (ovAmt > 0 && parsed.amount === ovAmt);
+    var isMultiExact = (stuRows.length >= 2 && sumAllRowsAmt > 0 && parsed.amount === sumAllRowsAmt);
+    var targetRows = isOverrideExact ? [mainStu] : (isMultiExact ? stuRows : (exactRowMatch ? [exactRowMatch] : [mainStu]));
+    var expectedAmt = isOverrideExact ? ovAmt : (isMultiExact ? sumAllRowsAmt : (ovAmt > 0 ? ovAmt : Number(targetRows[0].amount || 0)));
+
+    var refStatuses = targetRows[0].statuses || {};
+    var targetM = curMonth;
+    var curStVal = String(refStatuses[String(curMonth)] || "").trim().toUpperCase();
+    if (curStVal === "Y" && curMonth > 1 && String(refStatuses[String(curMonth - 1)] || "").trim().toUpperCase() === "") {
+      targetM = curMonth - 1;
+    }
+    matchedMonth = targetM;
+
+    var allTargetEmpty = true;
+    var anyTargetPaid = false;
+    for (var tr = 0; tr < targetRows.length; tr++) {
+      var tv = String((targetRows[tr].statuses || {})[String(targetM)] || "").trim().toUpperCase();
+      if (tv !== "") allTargetEmpty = false;
+      if (tv === "Y") anyTargetPaid = true;
+    }
+
+    var isExactTuition = (isOverrideExact || isMultiExact || exactRowMatch !== null);
+    var isSmallForBook = (parsed.amount < bookMax && (minRowAmt <= 0 || parsed.amount < minRowAmt));
+    var comboDiff = (expectedAmt > 0 && parsed.amount > expectedAmt) ? (parsed.amount - expectedAmt) : 0;
+    var isComboBook = (!isExactTuition && comboDiff > 0 && comboDiff <= bookMax);
+
+    if ((senderInfo.hasBookKeyword && !isExactTuition && !isComboBook) || (!isExactTuition && isSmallForBook)) {
+      category = "book";
+      bookAmount = parsed.amount;
+      appliedNote = "📚 교재비 입금 감지 — '" + mainStu.name + "'" + howNote + " (₩" + parsed.amount.toLocaleString() + " · 원비 Y 제외)";
+    } else if (isComboBook) {
+      category = "academy_book";
+      bookAmount = comboDiff;
+      if (cfg.autoApplyTuition && cfg.allowComboAutoY && allTargetEmpty) {
+        if (!dryRun) {
+          var okC = true;
+          for (var cIdx = 0; cIdx < targetRows.length; cIdx++) {
+            var uC = updateAcademyTuition(curYear, targetRows[cIdx].rowNum, targetM, "Y", "", targetRows[cIdx].rawName);
+            if (uC && uC.ok) matchedRows.push(targetRows[cIdx].rowNum);
+            else okC = false;
+          }
+          if (okC) {
+            status = "auto_applied";
+            appliedNote = curYear + "년 " + targetM + "월 '" + mainStu.name + "' 자동 Y 반영 (원비 ₩" + expectedAmt.toLocaleString() + ovMemo + " + 교재비 ₩" + comboDiff.toLocaleString() + ")";
+          }
+        } else {
+          status = "auto_applied";
+          appliedNote = "[미리보기] 원비+교재비 합산 자동 Y 반영 예정";
+        }
+      } else {
+        appliedNote = "🏫 학원비(₩" + expectedAmt.toLocaleString() + ovMemo + ") + 📚 교재비(₩" + comboDiff.toLocaleString() + ") 합산 추정" + howNote;
+      }
+    } else {
+      category = "academy";
+      matchedStudent = targetRows.map(function(r) { return r.name; }).join(" + ");
+      matchedRowNum = targetRows[0].rowNum;
+      var amtOk = (expectedAmt <= 0 || isExactTuition);
+      if (cfg.autoApplyTuition && allTargetEmpty && amtOk) {
+        if (!dryRun) {
+          var allOk = true;
+          for (var yIdx = 0; yIdx < targetRows.length; yIdx++) {
+            var upd = updateAcademyTuition(curYear, targetRows[yIdx].rowNum, targetM, "Y", "", targetRows[yIdx].rawName);
+            if (upd && upd.ok) matchedRows.push(targetRows[yIdx].rowNum);
+            else allOk = false;
+          }
+          if (allOk) {
+            status = "auto_applied";
+            appliedNote = curYear + "년 " + targetM + "월 '" + matchedStudent + "' 자동 Y 반영 완료" + howNote + (isOverrideExact ? ovMemo : "");
+          } else {
+            appliedNote = "자동 Y 시도 중 일부 행 반영 실패 → 확인 필요";
+          }
+        } else {
+          status = "auto_applied";
+          appliedNote = "[미리보기] " + curYear + "년 " + targetM + "월 '" + matchedStudent + "' 자동 Y 반영 예정" + howNote + (isOverrideExact ? ovMemo : "");
+        }
+      } else if (anyTargetPaid) {
+        appliedNote = "'" + matchedStudent + "' " + targetM + "월은 이미 Y 처리되어 확인 대기에 보관됨" + howNote;
+      } else if (!amtOk) {
+        appliedNote = "'" + mainStu.name + "' 등록 원비(₩" + expectedAmt.toLocaleString() + ")와 입금액 차이 → 확인 대기" + howNote;
+      }
+    }
+  }
+
+  if (status === "pending" && !matchedStudent && (role === "cigar" || role === "auto")) {
+    try {
+      var cBundle = readCigarCustomers();
+      if (cBundle && cBundle.configured !== false && Array.isArray(cBundle.customers)) {
+        var cHits = [];
+        for (var ci = 0; ci < cBundle.customers.length; ci++) {
+          var cn = _normMatchStr(cBundle.customers[ci].name);
+          if (cn && (cn === senderNorm || cn === senderInfo.core)) {
+            cHits.push(cBundle.customers[ci]);
+          }
+        }
+        if (cHits.length === 1) {
+          category = "cigar";
+          matchedCustomer = cHits[0].name;
+          appliedNote = "기존 시가샵 손님 '" + cHits[0].name + "' 일치 → 품목 입력 대기";
+        }
+      }
+    } catch (e) {}
+
+    if (!matchedCustomer && Array.isArray(cfg.cigarRegulars)) {
+      for (var ri = 0; ri < cfg.cigarRegulars.length; ri++) {
+        var regN = _normMatchStr(cfg.cigarRegulars[ri]);
+        if (regN && (regN === senderNorm || regN === senderInfo.core)) {
+          category = "cigar";
+          matchedCustomer = String(cfg.cigarRegulars[ri]).trim();
+          appliedNote = "🚬 시가샵 단골 '" + matchedCustomer + "' 일치 → 품목 입력 대기";
+          break;
+        }
+      }
+    }
+
+    // 대기 중인 시가 품목 예약(cigar_orders) 자동 매칭
+    var ordMatch = _findMatchingCigarOrder(matchedCustomer || senderInfo.core, parsed.sender, parsed.amount);
+    if (ordMatch && ordMatch.order) {
+      var mOrd = ordMatch.order;
+      category = "cigar";
+      linkedCigarOrderId = String(mOrd.id || "");
+      suggestedCigarText = String(mOrd.itemsText || mOrd.rawText || "").trim();
+      suggestedCigarCustomer = String(mOrd.customerName || mOrd.contact || matchedCustomer || "").trim();
+      suggestedCigarPhone = String(mOrd.phone || "").trim();
+      if (!matchedCustomer && suggestedCigarCustomer) {
+        matchedCustomer = suggestedCigarCustomer;
+      }
+      var previewOrd = suggestedCigarText.replace(/\s+/g, " ").slice(0, 40);
+      appliedNote = (appliedNote ? (appliedNote + " · ") : "") + "🚬 품목예약 일치(" + previewOrd + ")";
+    }
+  }
+
+  if (status === "pending" && !matchedStudent && !matchedCustomer && role !== "cigar") {
+    var preReqMatch = (parsed.amount < bookMax) ? _findMatchingBookRequest("", parsed.amount) : null;
+    if (preReqMatch && preReqMatch.req) {
+      category = "book";
+      bookAmount = parsed.amount;
+      if (preReqMatch.req.studentName) {
+        matchedStudent = String(preReqMatch.req.studentName).trim();
+      }
+      appliedNote = "📚 교재 예약 금액 일치(₩" + parsed.amount.toLocaleString() + ") → " +
+        (matchedStudent ? ("'" + matchedStudent + "' 교재비 추정") : "교재비로 자동 분류");
+    } else if (senderInfo.hasBookKeyword || (role === "academy" && parsed.amount < bookMax)) {
+      category = "book";
+      bookAmount = parsed.amount;
+      appliedNote = senderInfo.hasBookKeyword
+        ? "📚 적요에 교재/과목 키워드 포함 → 교재비로 분류"
+        : "📚 학원 계좌 소액 입금(₩" + bookMax.toLocaleString() + " 미만) → 교재비로 자동 분류";
+    } else if (tuitionItems.length > 0) {
+      var amtHits = [];
+      for (var ai = 0; ai < tuitionItems.length; ai++) {
+        var aIt = tuitionItems[ai];
+        var aSt = String((aIt.statuses || {})[String(curMonth)] || "").trim().toUpperCase();
+        if (Number(aIt.amount || 0) === parsed.amount && aSt === "") {
+          amtHits.push(aIt);
+        }
+      }
+      if (amtHits.length >= 1) {
+        if (category === "unknown") category = "academy_guess";
+        if (amtHits.length === 1) {
+          matchedStudent = amtHits[0].name;
+          matchedRowNum = amtHits[0].rowNum;
+          appliedNote = "금액 일치 미납 학생 추천: " + amtHits[0].name;
+        } else {
+          appliedNote = "동일 원비 미납 학생 " + amtHits.length + "명 — 대기함에서 학생 선택";
+        }
+      }
+    }
+  }
+
+  // 교재비 -> '교재 문자 예약(book_requests)' 자동 연결 & 선택적 자동 시트 반영
+  if ((category === "book" || category === "academy_book") && (bookAmount > 0 || parsed.amount > 0)) {
+    var targetBookAmt = bookAmount > 0 ? bookAmount : parsed.amount;
+    var reqMatch = _findMatchingBookRequest(matchedStudent, targetBookAmt);
+    if (reqMatch && reqMatch.req) {
+      linkedBookRequestId = String(reqMatch.req.id || "");
+      suggestedBookTitle = String(reqMatch.req.matchedBookTitle || "");
+      suggestedBookGrade = String(reqMatch.req.matchedBookGrade || "");
+      suggestedBookId = Number(reqMatch.req.matchedBookId || 0);
+      if (!matchedStudent && reqMatch.req.studentName) {
+        matchedStudent = reqMatch.req.studentName;
+      }
+      if (suggestedBookTitle) {
+        appliedNote += " · 📩 문자예약 일치([" + suggestedBookGrade + "급] " + suggestedBookTitle + ")";
+      } else {
+        appliedNote += " · 📩 문자예약 일치(재고 미지정)";
+      }
+
+      if (category === "book" && status === "pending" && cfg.autoApplyBookSale && reqMatch.exact && suggestedBookTitle) {
+        if (!dryRun) {
+          try {
+            var bkAutoRes = recordBookSale({
+              saleDate: dateStr,
+              amount: targetBookAmt,
+              student: matchedStudent,
+              bookTitle: suggestedBookTitle,
+              bookGrade: suggestedBookGrade,
+              bookId: suggestedBookId,
+              removeFromInventory: true,
+              requestId: linkedBookRequestId,
+              note: "교재 문자예약 자동 반영(" + parsed.bank + " · " + parsed.sender + ")"
+            });
+            status = "applied_book";
+            appliedBookInfo = {
+              saleDate: dateStr,
+              amount: targetBookAmt,
+              removedBook: bkAutoRes.removedBook,
+              requestId: linkedBookRequestId
+            };
+            appliedNote = "🤖 '책' 탭 " + bkAutoRes.month + " 매출 +₩" + targetBookAmt.toLocaleString() + " · '" + suggestedBookTitle + "' 재고 자동 반영 완료";
+          } catch (e) {
+            appliedNote += " (자동 반영 실패: " + String(e) + ")";
+          }
+        } else {
+          status = "applied_book";
+          appliedNote = "[미리보기] '책' 탭 매출 +₩" + targetBookAmt.toLocaleString() + " 및 '" + suggestedBookTitle + "' 재고 자동 삭제 예정";
+        }
+      }
+    } else {
+      try {
+        var bkB = readAcademyBooks();
+        var bkList = (bkB && bkB.books) || [];
+        var bkG = _matchInventoryBook(bkList, parsed.sender + " " + parsed.cleanedBody, targetBookAmt, "");
+        if (bkG.book) {
+          suggestedBookTitle = bkG.book.title;
+          suggestedBookGrade = bkG.book.grade;
+          suggestedBookId = bkG.book.id;
+        } else {
+          var rateMapFb = { A: 0.85, B: 0.75, C: 0.65 };
+          var exactFb = [];
+          var truncFb = [];
+          for (var fbI = 0; fbI < bkList.length; fbI++) {
+            var fbBk = bkList[fbI];
+            if (!fbBk || Number(fbBk.qty || 0) <= 0) continue;
+            var fbAss = Math.round((Number(fbBk.listPrice) || 0) * (rateMapFb[fbBk.grade] || 0.75));
+            if (fbAss === targetBookAmt) exactFb.push(fbBk);
+            else if (_isTruncatedBookPrice(fbAss, targetBookAmt)) truncFb.push(fbBk);
+          }
+          var pickedFb = exactFb.length === 1 ? exactFb[0] : (exactFb.length === 0 && truncFb.length === 1 ? truncFb[0] : null);
+          if (pickedFb) {
+            suggestedBookTitle = pickedFb.title;
+            suggestedBookGrade = pickedFb.grade;
+            suggestedBookId = pickedFb.id;
+            if (!matchedStudent && pickedFb.targetStudent && String(pickedFb.targetStudent).indexOf(",") === -1) {
+              matchedStudent = String(pickedFb.targetStudent).trim();
+              appliedNote += " · 📖 책 시트 대상학생 추천(" + matchedStudent + ")";
+            }
+          }
+        }
+      } catch (e) {}
+    }
+  }
+
+  var item = {
+    id: "dep-" + nowMs + "-" + Math.floor(Math.random() * 1000),
+    ts: nowMs,
+    receivedAt: receivedAt,
+    date: dateStr,
+    bank: parsed.bank,
+    account: parsed.account,
+    accountSuffix: parsed.accountSuffix,
+    sender: parsed.sender,
+    senderCore: senderInfo.core,
+    amount: parsed.amount,
+    rawText: (title && text && text.indexOf(title) === -1) ? ("[" + title + "] " + text) : (text || title),
+    category: category,
+    status: status,
+    matchedStudent: matchedStudent,
+    matchedRowNum: matchedRowNum,
+    matchedRows: matchedRows,
+    matchedMonth: matchedMonth,
+    matchedYear: curYear,
+    matchedCustomer: matchedCustomer,
+    bookAmount: bookAmount,
+    linkedBookRequestId: linkedBookRequestId,
+    suggestedBookTitle: suggestedBookTitle,
+    suggestedBookGrade: suggestedBookGrade,
+    suggestedBookId: suggestedBookId,
+    appliedBookInfo: appliedBookInfo,
+    linkedCigarOrderId: linkedCigarOrderId,
+    suggestedCigarText: suggestedCigarText,
+    suggestedCigarCustomer: suggestedCigarCustomer,
+    suggestedCigarPhone: suggestedCigarPhone,
+    appliedNote: appliedNote
+  };
+
+  if (!dryRun) {
+    queue.unshift(item);
+    if (queue.length > 200) queue = queue.slice(0, 200);
+    writeKV("deposit_queue", queue);
+  }
+
+  var notifyTitle = "🔔 입금 확인 대기";
+  var notifyBody = parsed.bank + " · " + parsed.sender + " · ₩" + parsed.amount.toLocaleString();
+  if (status === "auto_applied") {
+    notifyTitle = "✅ 학원비 자동 Y 완료";
+    notifyBody = matchedStudent + " (" + matchedMonth + "월 · ₩" + parsed.amount.toLocaleString() + ")";
+  } else if (status === "applied_book") {
+    notifyTitle = "✅ 교재비 자동 반영 완료";
+    notifyBody = (matchedStudent || parsed.sender) + " · ₩" + parsed.amount.toLocaleString() + " (" + suggestedBookTitle + ")";
+  } else if (linkedCigarOrderId) {
+    notifyTitle = "🚬 시가샵 입금 (품목예약 일치)";
+    notifyBody = (matchedCustomer || parsed.sender) + " · ₩" + parsed.amount.toLocaleString() + " — 대시보드에서 2클릭 반영";
+  } else if (category === "cigar") {
+    notifyTitle = "🚬 시가샵 입금 대기";
+    notifyBody = (matchedCustomer || parsed.sender) + " · ₩" + parsed.amount.toLocaleString();
+  } else if (category === "book") {
+    notifyTitle = "📚 교재비 입금 대기";
+    notifyBody = (matchedStudent || parsed.sender) + " · ₩" + parsed.amount.toLocaleString();
+  }
+
+  return {
+    ignored: false,
+    dryRun: dryRun,
+    status: status,
+    category: category,
+    notifyTitle: notifyTitle,
+    notifyBody: notifyBody,
+    item: item
+  };
+}
+
+// -------------------- 속도 최적화: 통합 번들 조회 --------------------
+function readKVBatch(keys) {
+  var result = {};
+  for (var k = 0; k < keys.length; k++) {
+    result[String(keys[k])] = null;
+  }
+  var ss = _openSheetCached(HEALTH_SHEET_ID);
+  var sh = ss.getSheetByName(KV_TAB_NAME);
+  if (!sh) return result;
+  var lastRow = sh.getLastRow();
+  var lastCol = Math.max(3, sh.getLastColumn());
+  if (lastRow < 2) return result;
+
+  var want = {};
+  for (var w = 0; w < keys.length; w++) want[String(keys[w])] = true;
+
+  var values = sh.getRange(2, 1, lastRow - 1, lastCol).getValues();
+  for (var i = 0; i < values.length; i++) {
+    var rowKey = String(values[i][0] || "");
+    if (!want[rowKey]) continue;
+    var joined = values[i].slice(2).map(function(v) { return String(v || ""); }).join("");
+    if (joined) {
+      try {
+        result[rowKey] = JSON.parse(joined);
+      } catch (e) {}
+    }
+  }
+  return result;
+}
+
+function readDepositQuick() {
+  var kvs = readKVBatch(["deposit_queue", "book_requests", "cigar_orders"]);
+  return {
+    queue: Array.isArray(kvs["deposit_queue"]) ? kvs["deposit_queue"] : [],
+    bookRequests: Array.isArray(kvs["book_requests"]) ? kvs["book_requests"] : [],
+    cigarOrders: Array.isArray(kvs["cigar_orders"]) ? kvs["cigar_orders"] : [],
+    syncedAt: Utilities.formatDate(new Date(), "Asia/Seoul", "yyyy-MM-dd HH:mm:ss")
+  };
+}
+
+function readDepositBundle(year) {
+  var y = Number(year) || Number(Utilities.formatDate(new Date(), "Asia/Seoul", "yyyy"));
+  var kvs = readKVBatch(["deposit_config", "deposit_queue", "book_requests", "cigar_orders"]);
+
+  var books = [];
+  var monthlyFlow = [];
+  var tuition = { year: y, sheetName: "납부내역(" + y + ")", exists: false, items: [] };
+  try {
+    var acadSs = _openSheetCached(ACADEMY_SHEET_ID);
+    var shBook = acadSs.getSheetByName("책");
+    if (shBook) {
+      var lay = _findBookSheetLayout(shBook);
+      var rows = lay.rows;
+      var ymKeys = Object.keys(lay.monthRows).sort();
+      for (var m = 0; m < ymKeys.length; m++) {
+        var ym = ymKeys[m];
+        var mr = lay.monthRows[ym] - 1;
+        monthlyFlow.push({
+          month: ym,
+          buy: _parseMoneyCell(rows[mr][lay.buyCol - 1]),
+          sell: _parseMoneyCell(rows[mr][lay.sellCol - 1])
+        });
+      }
+      for (var i = lay.dataStartRow - 1; i < lay.sumRow - 1; i++) {
+        var r = rows[i];
+        var col0 = String(r[0] || "").trim();
+        var title = String(r[2] || "").trim();
+        if (col0.indexOf("합계") !== -1 || !title) continue;
+        var gRaw = String(r[3] || "B").trim().toUpperCase().charAt(0);
+        books.push({
+          id: Number(String(col0).replace(/[^\d]/g, "")) || (books.length + 1),
+          rowNum: i + 1,
+          level: String(r[1] || "중등").trim(),
+          title: title,
+          grade: (gRaw === "A" || gRaw === "B" || gRaw === "C") ? gRaw : "B",
+          listPrice: Number(String(r[4] || "0").replace(/[^\d]/g, "")) || 0,
+          qty: Number(String(r[6] || "0").replace(/[^\d]/g, "")) || 0,
+          note: String(r[8] || "").trim(),
+          targetStudent: (r.length >= 10) ? String(r[9] || "").trim() : ""
+        });
+      }
+    }
+    tuition = readAcademyTuition(y);
+  } catch (e) {}
+
+  var cigarCustomers = { configured: false, customers: [] };
+  try {
+    cigarCustomers = readCigarCustomers();
+  } catch (e) {}
+
+  return {
+    config: kvs["deposit_config"],
+    queue: Array.isArray(kvs["deposit_queue"]) ? kvs["deposit_queue"] : [],
+    bookRequests: Array.isArray(kvs["book_requests"]) ? kvs["book_requests"] : [],
+    cigarOrders: Array.isArray(kvs["cigar_orders"]) ? kvs["cigar_orders"] : [],
+    books: books,
+    monthlyFlow: monthlyFlow,
+    tuition: tuition,
+    cigarCustomers: cigarCustomers,
+    syncedAt: Utilities.formatDate(new Date(), "Asia/Seoul", "yyyy-MM-dd HH:mm:ss")
+  };
+}
