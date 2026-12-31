@@ -179,26 +179,28 @@ def _bump_widget_ver():
     st.session_state["cal_widget_ver"] = int(st.session_state.get("cal_widget_ver", 0)) + 1
 
 
-def _ensure_calendar_loaded(year: int, force: bool = False):
-    """캘린더 상태 + 당해 학원비 납부내역을 병렬 1회 왕복으로 동시 로드."""
+def _ensure_calendar_loaded(year: int, force: bool = False, extra_years: list[int] | None = None):
+    """캘린더 상태 + 당해(및 연말·연초 인접 연도) 학원비 납부내역을 병렬 1회 왕복으로 동시 로드."""
     t_cache = st.session_state.setdefault("cal_tuition_cache", {})
+    target_years = list(dict.fromkeys([int(year)] + [int(y) for y in (extra_years or [])]))
     need_cal = force or ("cal_state" not in st.session_state)
-    need_tui = force or (year not in t_cache)
-    if not need_cal and not need_tui:
+    need_years = [y for y in target_years if force or (y not in t_cache)]
+    if not need_cal and not need_years:
         return
     if not sheet_api.is_configured():
         st.session_state.setdefault("cal_state", _default_state())
-        t_cache.setdefault(year, {
-            "year": year, "sheetName": f"납부내역({year})", "exists": False,
-            "items": [], "error": "", "needsAppsScriptUpdate": False,
-        })
+        for y in target_years:
+            t_cache.setdefault(y, {
+                "year": y, "sheetName": f"납부내역({y})", "exists": False,
+                "items": [], "error": "", "needsAppsScriptUpdate": False,
+            })
         return
 
     specs = {}
     if need_cal:
         specs["calendar"] = ("kv", "calendar")
-    if need_tui:
-        specs["tuition"] = ("tuition", int(year))
+    for y in need_years:
+        specs[f"tuition_{y}"] = ("tuition", int(y))
 
     res_map = sheet_api.fetch_parallel(specs, force=force)
     if need_cal:
@@ -211,11 +213,11 @@ def _ensure_calendar_loaded(year: int, force: bool = False):
         if force:
             _bump_widget_ver()
 
-    if need_tui:
-        t_res = res_map.get("tuition") or {}
+    for y in need_years:
+        t_res = res_map.get(f"tuition_{y}") or {}
         bundle = {
-            "year": year,
-            "sheetName": f"납부내역({year})",
+            "year": y,
+            "sheetName": f"납부내역({y})",
             "exists": False,
             "items": [],
             "error": "",
@@ -224,14 +226,14 @@ def _ensure_calendar_loaded(year: int, force: bool = False):
         if t_res.get("ok") and isinstance(t_res.get("data"), dict):
             d = t_res["data"]
             bundle["exists"] = bool(d.get("exists", False))
-            bundle["sheetName"] = d.get("sheetName", f"납부내역({year})")
+            bundle["sheetName"] = d.get("sheetName", f"납부내역({y})")
             bundle["items"] = d.get("items", []) or []
         elif not t_res.get("ok"):
             err_s = str(t_res.get("error", ""))
             bundle["error"] = err_s
             if "Unknown action" in err_s:
                 bundle["needsAppsScriptUpdate"] = True
-        t_cache[year] = bundle
+        t_cache[y] = bundle
 
 
 def _load_state(force: bool = False) -> dict:
@@ -1789,7 +1791,8 @@ def _render_daily_timetable_card(
 def render():
     now = _now_kst()
     today_d = now.date()
-    _ensure_calendar_loaded(today_d.year, force=False)
+    adj_years = [today_d.year + 1] if today_d.month == 12 else ([today_d.year - 1] if today_d.month == 1 else [])
+    _ensure_calendar_loaded(today_d.year, force=False, extra_years=adj_years)
     state = _load_state()
 
     if "cal_sel_date" not in st.session_state:
@@ -1809,6 +1812,10 @@ def render():
 
     cur_tuition = _load_tuition(today_d.year)
     overdue_list = _collect_overdue_tuition(cur_tuition, today_d)
+    if today_d.month == 1:
+        prev_tuition = _load_tuition(today_d.year - 1)
+        prev_dec_ov = [x for x in _collect_overdue_tuition(prev_tuition, today_d) if x["month"] == 12]
+        overdue_list = overdue_list + prev_dec_ov
 
     h1, h2 = st.columns([6, 1.5])
     with h1:
@@ -1816,7 +1823,7 @@ def render():
     with h2:
         if st.button("🔄 시트 새로고침", key="cal_refresh", use_container_width=True):
             st.session_state["cal_tuition_cache"] = {}
-            _ensure_calendar_loaded(today_d.year, force=True)
+            _ensure_calendar_loaded(today_d.year, force=True, extra_years=adj_years)
             st.rerun()
 
     if cur_tuition.get("needsAppsScriptUpdate"):
@@ -1889,7 +1896,8 @@ def render():
             with st.container(border=True):
                 total_ov_amt = sum(int(x["item"].get("amount", 0) or 0) for x in overdue_list)
                 amt_summary = f" · 총 {total_ov_amt:,}원" if total_ov_amt > 0 else ""
-                st.error(f"🚨 **학원비 미납 알림 ({len(overdue_list)}건{amt_summary})** — 납부일이 지났으나 시트(`{cur_tuition['sheetName']}`)에 `Y`가 입력되지 않았습니다.")
+                ov_sheet_names = ", ".join(dict.fromkeys(f"납부내역({x['year']})" for x in overdue_list))
+                st.error(f"🚨 **학원비 미납 알림 ({len(overdue_list)}건{amt_summary})** — 납부일이 지났으나 시트(`{ov_sheet_names}`)에 `Y`가 입력되지 않았습니다.")
                 for ov in overdue_list:
                     it = ov["item"]
                     m_num = ov["month"]
@@ -1898,8 +1906,9 @@ def render():
                     oc1, oc2 = st.columns([3.8, 2.2])
                     g_lbl = f"[{it['grade']}] " if it.get("grade") else ""
                     a_lbl = f" · {int(it['amount']):,}원" if it.get("amount") else ""
+                    ym_lbl = f"{ov['year']}년 {m_num}월" if ov["year"] != today_d.year else f"{m_num}월"
                     oc1.markdown(
-                        f"• **{g_lbl}{it['name']}** ({m_num}월 · 매월 {it['dueDay']}일{a_lbl}) &nbsp; "
+                        f"• **{g_lbl}{it['name']}** ({ym_lbl} · 매월 {it['dueDay']}일{a_lbl}) &nbsp; "
                         f"`🚨 미납 {ov_days}일 경과`"
                     )
                     with oc2:

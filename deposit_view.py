@@ -1018,6 +1018,34 @@ def _suggest_card_matches(
     }
 
 
+def _resolve_default_tuition_ym(dep: dict, dep_year: int, dep_month: int, cur_items: list[dict], payer_map: dict) -> tuple[int, int]:
+    """입금 카드의 기본 (연도, 월)을 결정 — 12월 선납(내년 1월) 시 납부내역(YYYY+1) 자동 제안."""
+    init_y = _safe_int(dep.get("matchedYear"), dep_year)
+    if not (2024 <= init_y <= 2035):
+        init_y = dep_year
+    init_m = _safe_int(dep.get("matchedMonth"), dep_month)
+    if not (1 <= init_m <= 12):
+        init_m = dep_month
+
+    # 12월 입금인데 해당 학생의 12월이 이미 Y라면 다음 해(YYYY+1) 1월 시트 존재 여부 확인 후 자동 제안
+    if init_y == dep_year and init_m == 12 and cur_items:
+        g_idx = _guess_student_index(dep, cur_items, payer_map, 12)
+        if g_idx > 0:
+            stu_it = cur_items[g_idx - 1]
+            st_12 = str((stu_it.get("statuses") or {}).get("12", "")).strip().upper()
+            st_11 = str((stu_it.get("statuses") or {}).get("11", "")).strip().upper()
+            if st_12 == "Y" and st_11 != "":
+                nxt_b = _load_tuition_items(init_y + 1)
+                if nxt_b.get("exists"):
+                    stu_base = _norm_str(re.sub(r"\([^)]*\)", "", str(stu_it.get("name") or "")))
+                    for nit in nxt_b.get("items", []):
+                        if _norm_str(re.sub(r"\([^)]*\)", "", str(nit.get("name") or ""))) == stu_base:
+                            if str((nit.get("statuses") or {}).get("1", "")).strip().upper() == "":
+                                return init_y + 1, 1
+                            break
+    return init_y, init_m
+
+
 def _cb_apply_sim_preset(bank: str, text: str):
     st.session_state["dep_sim_bank_sel"] = bank
     st.session_state["dep_sim_text_in"] = text
@@ -1068,6 +1096,7 @@ def render():
             help="원비 명단·교재 재고·시가샵 손님·설정까지 1회 통합 호출로 모두 새로고침합니다.",
             use_container_width=True,
         ):
+            st.session_state["cal_tuition_cache"] = {}
             _ensure_bundle_loaded(today_d.year, force=True)
             st.toast("☁️ 전체 데이터 동기화 완료!")
             st.rerun()
@@ -1181,9 +1210,20 @@ def render():
                     except Exception:
                         dep_year, dep_month = today_d.year, today_d.month
 
-                    target_month = _safe_int(dep.get("matchedMonth"), dep_month)
-                    if not (1 <= target_month <= 12):
-                        target_month = dep_month
+                    target_year_init, target_month = _resolve_default_tuition_ym(
+                        dep, dep_year, dep_month, tuition_items, cfg.get("payerMap", {})
+                    )
+                    yr_opts_p = sorted({today_d.year - 1, today_d.year, today_d.year + 1, dep_year, target_year_init})
+                    sel_y_key = f"dep_yr_{did}_{wver}"
+                    cur_sel_y = int(st.session_state.get(sel_y_key, target_year_init))
+                    if cur_sel_y not in yr_opts_p:
+                        cur_sel_y = target_year_init
+                    card_t_bundle = _load_tuition_items(cur_sel_y)
+                    card_t_items = card_t_bundle.get("items", []) if card_t_bundle.get("exists") else []
+                    card_stu_labels = ["— 학생 선택 —"] + [
+                        f"[{it.get('grade', '-')}] {it['name']} (매월 {it.get('dueDay') or '-'}일 · ₩{_safe_int(it.get('amount', 0)):,})"
+                        for it in card_t_items
+                    ]
 
                     with st.container(border=True):
                         top1, top2 = st.columns([4.5, 1.8])
@@ -1222,15 +1262,23 @@ def render():
                         a_col1, a_col2, a_col3 = st.columns([3.2, 2.0, 1.2])
 
                         with a_col1:
-                            def_stu_idx = _guess_student_index(dep, tuition_items, cfg.get("payerMap", {}), target_month, matched_bk_req=matched_bk_req)
-                            sc1, sc2 = st.columns([3.0, 1.2])
+                            def_stu_idx = _guess_student_index(dep, card_t_items, cfg.get("payerMap", {}), target_month, matched_bk_req=matched_bk_req)
+                            sc1, sc_y, sc2 = st.columns([2.5, 1.05, 0.9])
                             sel_stu_idx = sc1.selectbox(
                                 "학생 선택",
-                                options=list(range(len(stu_labels))),
-                                index=min(def_stu_idx, len(stu_labels) - 1),
-                                format_func=lambda i: stu_labels[i],
+                                options=list(range(len(card_stu_labels))),
+                                index=min(def_stu_idx, len(card_stu_labels) - 1),
+                                format_func=lambda i: card_stu_labels[i],
                                 label_visibility="collapsed",
-                                key=f"dep_stu_{did}_{wver}",
+                                key=f"dep_stu_{did}_{cur_sel_y}_{wver}",
+                            )
+                            sel_y = sc_y.selectbox(
+                                "연도",
+                                options=yr_opts_p,
+                                index=yr_opts_p.index(target_year_init),
+                                format_func=lambda y: f"{y}년",
+                                label_visibility="collapsed",
+                                key=sel_y_key,
                             )
                             sel_m = sc2.selectbox(
                                 "월",
@@ -1240,6 +1288,8 @@ def render():
                                 label_visibility="collapsed",
                                 key=f"dep_mon_{did}_{wver}",
                             )
+                            if not card_t_bundle.get("exists"):
+                                st.caption(f"⚠️ 학원 시트에 `납부내역({sel_y})` 탭이 아직 없습니다.")
 
                             # 교재비 또는 합산 입금 시 '책' 탭 재고 선택 드롭다운 표시
                             sel_book_idx = 0
@@ -1275,10 +1325,10 @@ def render():
                                 disabled=(sel_stu_idx == 0),
                                 use_container_width=True,
                             ):
-                                chosen_it = tuition_items[sel_stu_idx - 1]
+                                chosen_it = card_t_items[sel_stu_idx - 1]
                                 try:
                                     sheet_api.update_tuition(
-                                        year=dep_year,
+                                        year=int(sel_y),
                                         row_num=int(chosen_it["rowNum"]),
                                         month=int(sel_m),
                                         status="Y",
@@ -1325,10 +1375,10 @@ def render():
                                     dep["matchedRowNum"] = chosen_it["rowNum"]
                                     dep["matchedRows"] = [int(chosen_it["rowNum"])]
                                     dep["matchedMonth"] = int(sel_m)
-                                    dep["matchedYear"] = int(dep_year)
-                                    dep["appliedNote"] = f"{dep_year}년 {sel_m}월 '{chosen_it['name']}' Y 반영 완료{extra_bk}"
-                                    _apply_local_tuition_status(dep_year, [int(chosen_it["rowNum"])], int(sel_m), "Y")
-                                    _save_queue(queue, f"'{chosen_it['name']}' {sel_m}월 학원비(Y) 시트 반영 완료!")
+                                    dep["matchedYear"] = int(sel_y)
+                                    dep["appliedNote"] = f"{sel_y}년 {sel_m}월 '{chosen_it['name']}' Y 반영 완료{extra_bk}"
+                                    _apply_local_tuition_status(int(sel_y), [int(chosen_it["rowNum"])], int(sel_m), "Y")
+                                    _save_queue(queue, f"'{chosen_it['name']}' {sel_y}년 {sel_m}월 학원비(Y) 시트 반영 완료!")
                                     st.rerun()
                                 except Exception as e:
                                     st.error(f"학원비 Y 반영 실패: {e}")
@@ -1342,8 +1392,8 @@ def render():
                             ):
                                 try:
                                     stu_name = ""
-                                    if sel_stu_idx > 0:
-                                        chosen_it = tuition_items[sel_stu_idx - 1]
+                                    if sel_stu_idx > 0 and sel_stu_idx <= len(card_t_items):
+                                        chosen_it = card_t_items[sel_stu_idx - 1]
                                         stu_name = chosen_it["name"]
                                         dep["matchedStudent"] = stu_name
                                         learn_key = sender_core if (sender_core and sender_core != "입금자 미상") else sender
@@ -1533,25 +1583,28 @@ def render():
                 "**등록된 카드 결제 학생 미납 후보**를 추천합니다. 같은 날 여러 명이 합산 정산된 경우 학생을 여러 명 선택해 일괄 `Y` 반영할 수 있습니다."
             )
 
-            # 카드 학생을 위쪽에 우선 정렬한 멀티셀렉트 옵션 맵
+            # 카드 학생을 위쪽에 우선 정렬한 연도별 옵션 맵 빌더
             issuer_map_ui = cfg.get("cardStudentIssuers") or {}
             card_stu_set_ui = {_norm_str(x) for x in (cfg.get("cardStudents") or []) if str(x).strip()}
             for k_iss in issuer_map_ui:
                 bk_i = _norm_str(re.sub(r"\([^)]*\)", "", str(k_iss or "")))
                 if bk_i:
                     card_stu_set_ui.add(bk_i)
-            ordered_tuition = sorted(
-                tuition_items,
-                key=lambda it: (
-                    0 if _norm_str(re.sub(r"\([^)]*\)", "", str(it.get("name") or ""))) in card_stu_set_ui else 1,
-                    _safe_int(it.get("rowNum", 999)),
-                ),
-            )
-            row_to_item = {int(it["rowNum"]): it for it in ordered_tuition}
-            row_options = [int(it["rowNum"]) for it in ordered_tuition]
 
-            def _fmt_card_stu_opt(rnum: int, m_num: int) -> str:
-                it = row_to_item.get(rnum)
+            def _build_card_year_ctx(yr_val: int):
+                yb = _load_tuition_items(yr_val)
+                y_items = yb.get("items", []) if yb.get("exists") else []
+                ord_t = sorted(
+                    y_items,
+                    key=lambda it: (
+                        0 if _norm_str(re.sub(r"\([^)]*\)", "", str(it.get("name") or ""))) in card_stu_set_ui else 1,
+                        _safe_int(it.get("rowNum", 999)),
+                    ),
+                )
+                return yb, ord_t, {int(it["rowNum"]): it for it in ord_t}, [int(it["rowNum"]) for it in ord_t]
+
+            def _fmt_card_stu_opt(rnum: int, m_num: int, r_map: dict) -> str:
+                it = r_map.get(rnum)
                 if not it:
                     return str(rnum)
                 b_n = _norm_str(re.sub(r"\([^)]*\)", "", str(it.get("name") or "")))
@@ -1578,13 +1631,22 @@ def render():
                 except Exception:
                     dep_year, dep_month = today_d.year, today_d.month
 
+                target_y_init = _safe_int(dep.get("matchedYear"), dep_year)
+                if not (2024 <= target_y_init <= 2035):
+                    target_y_init = dep_year
                 target_m_init = _safe_int(dep.get("matchedMonth"), dep_month)
                 if not (1 <= target_m_init <= 12):
                     target_m_init = dep_month
 
+                yr_opts_c = sorted({today_d.year - 1, today_d.year, today_d.year + 1, dep_year, target_y_init})
+                sel_y_c_key = f"card_yr_{did}_{wver}"
                 sel_m_key = f"card_mon_{did}_{wver}"
+                cur_sel_y = int(st.session_state.get(sel_y_c_key, target_y_init))
+                if cur_sel_y not in yr_opts_c:
+                    cur_sel_y = target_y_init
                 cur_sel_m = int(st.session_state.get(sel_m_key, target_m_init))
-                sug = _suggest_card_matches(dep, tuition_items, cfg, cur_sel_m, dep_date)
+                card_y_bundle, ordered_tuition, row_to_item, row_options = _build_card_year_ctx(cur_sel_y)
+                sug = _suggest_card_matches(dep, ordered_tuition, cfg, cur_sel_m, dep_date)
                 est = sug["est"]
                 orig_amt = est["orig"]
                 fee_amt = max(0, orig_amt - settled_amt)
@@ -1650,15 +1712,22 @@ def render():
                     if all_paid_refs:
                         st.caption(f"참고 — {cur_sel_m}월 이미 `Y` 완료된 동일 원비 카드 학생: {', '.join(all_paid_refs)}")
 
-                    # 액션 행: 학생 멀티셀렉트 + 월 선택 + 버튼 3종
-                    ac1, ac2 = st.columns([4.4, 1.0])
+                    # 액션 행: 학생 멀티셀렉트 + 연도 선택 + 월 선택
+                    ac1, ac_y, ac2 = st.columns([3.8, 0.95, 0.85])
                     def_rows = [r for r in sug["default_row_nums"] if r in row_to_item]
                     sel_rows = ac1.multiselect(
                         "Y 반영할 학생 선택 (합산 정산 시 여러 명 선택 가능)",
                         options=row_options,
                         default=def_rows,
-                        format_func=lambda r, m=cur_sel_m: _fmt_card_stu_opt(r, m),
-                        key=f"card_stus_{did}_{wver}",
+                        format_func=lambda r, m=cur_sel_m, rm=row_to_item: _fmt_card_stu_opt(r, m, rm),
+                        key=f"card_stus_{did}_{cur_sel_y}_{wver}",
+                    )
+                    sel_y_card = ac_y.selectbox(
+                        "반영 연도",
+                        options=yr_opts_c,
+                        index=yr_opts_c.index(target_y_init),
+                        format_func=lambda y: f"{y}년",
+                        key=sel_y_c_key,
                     )
                     sel_m_card = ac2.selectbox(
                         "반영 월",
@@ -1667,6 +1736,8 @@ def render():
                         format_func=lambda m: f"{m}월",
                         key=sel_m_key,
                     )
+                    if not card_y_bundle.get("exists"):
+                        st.caption(f"⚠️ 학원 시트에 `납부내역({sel_y_card})` 탭이 아직 없습니다.")
 
                     sel_sum = sum(_safe_int(row_to_item[r].get("amount", 0)) for r in sel_rows if r in row_to_item)
                     if sel_rows and orig_amt > 0:
@@ -1704,7 +1775,7 @@ def render():
                             for r_num in sel_rows:
                                 it_c = row_to_item[r_num]
                                 sheet_api.update_tuition(
-                                    year=dep_year,
+                                    year=int(sel_y_card),
                                     row_num=int(r_num),
                                     month=int(sel_m_card),
                                     status="Y",
@@ -1720,7 +1791,7 @@ def render():
                             dep["matchedRowNum"] = int(sel_rows[0])
                             dep["matchedRows"] = [int(r) for r in sel_rows]
                             dep["matchedMonth"] = int(sel_m_card)
-                            dep["matchedYear"] = int(dep_year)
+                            dep["matchedYear"] = int(sel_y_card)
                             if card_iss and learn_card_iss:
                                 iss_cfg = cfg.setdefault("cardStudentIssuers", {})
                                 cfg_changed = False
@@ -1740,10 +1811,10 @@ def render():
 
                             dep["appliedNote"] = (
                                 f"💳 카드 원금 ₩{orig_amt:,}({est['cardType']}) → "
-                                f"{dep_year}년 {sel_m_card}월 '{' + '.join(applied_names)}' Y 반영 완료"
+                                f"{sel_y_card}년 {sel_m_card}월 '{' + '.join(applied_names)}' Y 반영 완료"
                             )
-                            _apply_local_tuition_status(dep_year, [int(r) for r in sel_rows], int(sel_m_card), "Y")
-                            _save_queue(queue, f"카드 정산 '{' + '.join(applied_names)}' {sel_m_card}월 Y 반영 완료!")
+                            _apply_local_tuition_status(int(sel_y_card), [int(r) for r in sel_rows], int(sel_m_card), "Y")
+                            _save_queue(queue, f"카드 정산 '{' + '.join(applied_names)}' {sel_y_card}년 {sel_m_card}월 Y 반영 완료!")
                             st.rerun()
                         except Exception as e:
                             st.error(f"카드 원비 Y 반영 실패: {e}")
